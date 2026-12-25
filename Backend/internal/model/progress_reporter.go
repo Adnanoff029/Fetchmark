@@ -21,8 +21,12 @@ type ProgressReporter struct {
 
 type ProgressSnapshot struct {
 	Download
-	BytesPerSecond float64
-	SpeedAvailable bool
+	BytesPerSecond   float64
+	SpeedAvailable   bool
+	PercentCompleted float64
+	PercentAvailable bool
+	ETASeconds       float64
+	ETAAvailable     bool
 }
 
 // NewProgressReporter creates a reporter that sends snapshots to publish.
@@ -46,6 +50,17 @@ func (r *ProgressReporter) Flush(now time.Time) {
 		Download:       snapshot,
 		BytesPerSecond: bps,
 		SpeedAvailable: isAvailable,
+	}
+	if snapshot.TotalBytes != nil && *snapshot.TotalBytes > 0 {
+		total := *snapshot.TotalBytes
+		percentage := 100 * float64(snapshot.DownloadedBytes) / float64(total)
+		progressSnapshot.PercentCompleted = percentage
+		progressSnapshot.PercentAvailable = true
+		if isAvailable && bps > 0 && snapshot.DownloadedBytes <= total {
+			remaining := total - snapshot.DownloadedBytes
+			progressSnapshot.ETASeconds = float64(remaining) / bps
+			progressSnapshot.ETAAvailable = true
+		}
 	}
 	r.publish(*progressSnapshot)
 }

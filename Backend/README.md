@@ -1,31 +1,32 @@
 # Go Download Manager — Backend Development Roadmap
 
-This document is the development path for the Go backend. Milestones 0 and 1 are complete for the tested single-transfer workflow. The engine includes streaming, safe publication, cancellation, configurable stalled-read detection, a portable filename policy, structured errors, regression tests, allocation benchmarks, and isolated heap measurements. Milestones 2 onward describe planned features.
+This document is the development path for the Go backend. Milestones 0–2 are complete for the tested single-transfer workflow. The engine streams downloads to disk, handles cancellation and stalled reads, and reports progress through synchronized snapshots. Milestone 3 adds the job queue and a limit on concurrent downloads.
 
 The goal is a reliable local download manager that a separate frontend can control. Build correctness and recovery first, then improve throughput and add advanced features.
 
 ## New-chat handoff
 
-**Current checkpoint:** Milestones 0 and 1 are complete for the tested single-download workflow. Milestone 2 has been discussed but not implemented. `internal/model/` exists and is currently empty; the next file to create is `internal/model/download.go` with package `model`.
+**Current checkpoint.** Milestones 0–2 are complete. The transfer engine can update a `DownloadState` and publish throttled snapshots with rolling speed, percentage, and ETA.
 
 **Working style:** the user is learning Go and generally wants to write the code themselves. Explain one manageable next step, review their changes, and help interpret errors. Implement changes directly when the user explicitly asks to do so.
 
-**Immediate next step:** define `Status` and the initial `Download` record shown in Milestone 2 below. Then add lifecycle-transition validation and tests, followed by byte-progress reporting. The initial model is a starting point; retry fields and remote validators can be added as the corresponding behavior is introduced.
+**Immediate next step.** Add `DownloadState.TransitionTo(next Status) error` in `internal/model/download_state.go`. Under one write lock, check `CanTransitionTo`, apply a valid status change, and update `UpdatedAt`. Test that a rejected transition leaves the record intact and that only one concurrent attempt to transition from queued to downloading succeeds.
 
 Important context to preserve:
 
 - Module: `github.com/Adnanoff029/Downloader`; Go version in `go.mod`: `1.27.1`. Run Go commands from `Backend/`.
 - The transfer API is `download.Download(ctx, client, sourceURL, downloadDir, destination, idleTimeout) error`. The destination is relative to the download directory; parent directories must already exist.
+- `download.DownloadWithProgress` exposes byte counts and response size. `download.DownloadWithState` takes the source and destination from a `model.DownloadState`, updates it during the transfer, and optionally publishes `model.ProgressSnapshot` values.
 - The parent context is supplied by the caller. The engine creates a child with `context.WithCancelCause`, uses it for the request, and checks its cause after copying. An idle timeout cancels the child while leaving the parent active.
 - The engine currently removes partial files on failure or cancellation. Retaining/checkpointing them for pause and resume belongs to later milestones.
 - `download.Error` exposes `Kind`, `Op`, and a wrapped cause. Use `errors.As` for categories/status details and `errors.Is` for cancellation, idle timeout, and filesystem sentinel errors.
 - The running executable exposes only `/healthz`. It creates a shared configured HTTP client but has no download-control API, queue manager, persistence, or frontend integration yet.
 - Correctness tests are in `internal/download/*_test.go`. Allocation benchmarks include the local server; `cmd/memorycheck` instead uses isolated processes. Results and limitations are in [docs/memory-report.md](docs/memory-report.md).
-- Last verified checks passed: `go test -race ./...`, `go vet ./...`, and a race-instrumented smoke run of the memory tool. No test rerun is needed solely because this handoff documentation changed.
+- The full `go test -race -count=1 ./...` suite passed after the percentage and ETA changes.
 
 Suggested opening message for the next chat:
 
-> Read Backend/README.md and inspect the current code. Milestones 0 and 1 are complete. Guide me through Milestone 2, starting with the download record and status types. I want to implement it myself, one step at a time.
+> Read Backend/README.md and inspect the current code. Milestones 0–2 are complete. Guide me through Milestone 3, starting with synchronized status transitions. I want to implement it myself, one step at a time.
 
 ## Current progress and next session
 
@@ -42,11 +43,13 @@ Suggested opening message for the next chat:
 - [x] Test that continued progress allows a transfer to exceed the idle-timeout duration.
 - [x] Add allocation benchmarks for 1, 16, 32, and 64 MiB transfers using a reusable 32 KiB server buffer.
 - [x] Measure sampled heap occupancy, GC-live heap, and post-GC retained heap in fresh downloader workers with a separate fixture server.
-- [ ] **Next: begin Milestone 2 by defining the download record and lifecycle states, then add progress reporting.**
+- [x] Milestone 2: define lifecycle states, test valid and invalid transitions, and report byte progress through synchronized snapshots.
+- [x] Publish progress snapshots at most once per 250 ms during writes, with a final flush and a five-second rolling speed estimate. Include percentage and ETA when the data supports them.
+- [ ] **Next.** Add synchronized status changes, then build the job registry, FIFO queue, and worker limit.
 
 The transfer timeout is distinct from the server's keep-alive timeout. Each response body read has a timer; a blocked read cancels the download's child context with `ErrTransferIdleTimeout`. The parent context remains active. The timer runs while waiting on the network reader, not while writing the received bytes to disk.
 
-The latest backend `go test -race ./...` and `go vet ./...` runs passed. `TestDownloadIdleTimeout` sends initial data, stalls, and checks that `errors.Is(err, ErrTransferIdleTimeout)` is true and the download directory is empty. Its longer parent deadline is a test safety limit. The 64 MiB test verifies output size; it does not measure memory consumption.
+`TestDownloadIdleTimeout` sends initial data, stalls, and checks that `errors.Is(err, ErrTransferIdleTimeout)` is true and the download directory is empty. Its longer parent deadline is a test safety limit. The 64 MiB test verifies output size. The memory tool measures heap usage separately.
 
 `TestDownloadContinuesWithProgress` sends and flushes 20 chunks, 100 milliseconds apart. It verifies that a roughly two-second transfer succeeds with a one-second idle timeout, contains all expected bytes, leaves only the completed file, and keeps the parent context active. Its ten-second parent deadline bounds failures; the idle timeout applies to each body read rather than the overall transfer.
 
@@ -54,9 +57,9 @@ The [memory measurement report](docs/memory-report.md) records three fresh worke
 
 Resume work in this order:
 
-1. Define the Milestone 2 download record and status types under `internal/model`, including an unknown total size distinct from zero.
-2. Define and test valid lifecycle transitions before building the queue manager.
-3. Add byte-progress reporting to the engine, then build synchronized snapshots and throttled speed/ETA reporting.
+1. Add and test `DownloadState.TransitionTo`.
+2. Build a manager that owns the job registry and FIFO queue, then enforce the configured `MaxActive` limit.
+3. Run transfers with `DownloadWithState` and one context per active job. Test queuing, cancellation isolation, and worker shutdown.
 
 ## Run the backend (Milestone 0)
 
@@ -267,60 +270,15 @@ Treat URL paths and `Content-Disposition` filenames as untrusted suggestions. St
 
 **Complete when:** a small file and a large file download correctly with bounded memory, cancellation stops promptly, and failed transfers are never exposed as completed files.
 
-## 5. Milestone 2 — Model state and report progress
+## 5. Milestone 2 — Model state and report progress (complete)
 
-**Status: not started.** The following initial model was the last suggested implementation task. Create `internal/model/download.go`:
+- `model.Download` records the job ID, source, destination, status, byte counts, and timestamps. Its `TotalBytes` pointer distinguishes an unknown size (`nil`) from a known empty file (zero).
+- `model.Status.CanTransitionTo` validates lifecycle transitions. Tests cover every pair of defined statuses, plus empty and unknown values.
+- `model.DownloadState` synchronizes progress updates and snapshot reads. Each snapshot has its own copy of the total size.
+- `download.DownloadWithProgress` reports response size and cumulative bytes written. `download.DownloadWithState` stores those updates and optionally publishes snapshots immediately before copying, at most once per 250 ms during copying, and once after the transfer ends. Use the returned error to determine the transfer outcome.
+- Published snapshots report speed over a five-second sample window. Percentage requires a known positive total. ETA also requires a positive available speed and a downloaded count no greater than the total.
 
-```go
-package model
-
-import "time"
-
-type Status string
-
-const (
-    StatusQueued      Status = "queued"
-    StatusDownloading Status = "downloading"
-    StatusPausing     Status = "pausing"
-    StatusPaused      Status = "paused"
-    StatusRetryWait   Status = "retry_wait"
-    StatusCompleted   Status = "completed"
-    StatusFailed      Status = "failed"
-    StatusCanceled    Status = "canceled"
-)
-
-type Download struct {
-    ID              string
-    SourceURL       string
-    Destination     string
-    Status          Status
-    DownloadedBytes int64
-    TotalBytes      *int64
-    CreatedAt       time.Time
-    UpdatedAt       time.Time
-}
-```
-
-`TotalBytes == nil` means unknown size. A pointer to zero means a known empty file. Keep these cases distinct when computing percentage and ETA. Declaring status constants does not enforce transitions; that is the next task after defining the model. This record does not itself download files or synchronize concurrent access.
-
-After the initial model, implement and test lifecycle-transition rules, then introduce progress reporting from bytes successfully written by the transfer engine. Later, the manager will own record updates and provide synchronized snapshots to callers.
-
-Define a download record with:
-
-| Field | Purpose |
-| --- | --- |
-| ID | Stable identifier independent of the filename |
-| Source URL | Original request target; redact credentials in logs and API responses |
-| Destination | Validated output location |
-| Status | Current lifecycle state |
-| Downloaded bytes | Bytes written so far |
-| Total bytes | Nullable; unknown is different from zero |
-| Created/updated timestamps | Queue ordering and inspection |
-| Error | Stable error code and safe human-readable explanation |
-| ETag / Last-Modified | Remote validators used for safe resume |
-| Retry count / next retry time | Bounded retry scheduling |
-
-Use explicit state transitions:
+The supported lifecycle transitions are:
 
 ```text
 queued -> downloading -> completed
@@ -331,11 +289,16 @@ queued / downloading / pausing / paused / retry_wait / failed -> canceled
 failed -> queued (explicit retry)
 ```
 
-The manager owns these transitions. A pause request becomes `paused` only after the worker has stopped and checkpointed. Completion, cancellation, and pause can race; define precedence and ensure each worker reports exactly one terminal outcome to the manager. Repeated pause or cancel requests should be safe.
+The manager will apply transitions to each job. Later milestones introduce pause checkpoints, remote validators, and retry metadata.
 
-Compute speed over a rolling time window. Report percentage and ETA only when meaningful; unknown size or zero speed must not produce misleading values. Throttle progress updates, for example to a few times per second, instead of emitting an event for every write. Synchronize shared state and expose immutable snapshots to readers.
+Run these checks from `Backend/`:
 
-**Complete when:** concurrent progress reads are race-free, unknown-length downloads work, and lifecycle transitions have unit tests.
+```sh
+go test -race -count=1 ./...
+go test -race -v -run '^(TestDownloadWithProgress|TestDownloadWithStatePublishesFinalSnapshot|TestProgressReporter.*)$' ./internal/download ./internal/model
+```
+
+Tests verify concurrent snapshot reads, unknown and zero-size responses, allowed lifecycle transitions, notification timing, speed, percentage, and ETA.
 
 ## 6. Milestone 3 — Queue and bounded concurrency
 
