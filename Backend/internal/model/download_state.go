@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -40,4 +41,17 @@ func (s *DownloadState) UpdateProgress(downloadedBytes int64, totalBytes *int64)
 		s.download.TotalBytes = &total
 	}
 	s.download.UpdatedAt = time.Now()
+}
+
+func (s *DownloadState) TransitionTo(next Status) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	current := s.download.Status
+	if !current.CanTransitionTo(next) {
+		return fmt.Errorf("cannot transition download from %q to %q state", current, next)
+	}
+	s.download.Status = next
+	s.download.UpdatedAt = time.Now()
+	return nil
 }

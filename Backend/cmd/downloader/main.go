@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Adnanoff029/Downloader/internal/config"
+	"github.com/Adnanoff029/Downloader/internal/manager"
 )
 
 func main() {
@@ -50,6 +51,9 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	client := &http.Client{Transport: transport}
 	defer client.CloseIdleConnections()
+
+	downloads := manager.NewManager(cfg.MaxActive, client, cfg.DownloadDir, cfg.TransferIdleTimeout)
+	defer downloads.Shutdown()
 
 	listener, err := net.Listen("tcp", cfg.ListenAddress)
 	if err != nil {

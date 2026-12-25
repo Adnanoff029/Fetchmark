@@ -1,16 +1,16 @@
 # Go Download Manager — Backend Development Roadmap
 
-This document is the development path for the Go backend. Milestones 0–2 are complete for the tested single-transfer workflow. The engine streams downloads to disk, handles cancellation and stalled reads, and reports progress through synchronized snapshots. Milestone 3 adds the job queue and a limit on concurrent downloads.
+This document is the development path for the Go backend. Milestones 0–2 are complete for the tested single-transfer workflow. The engine streams downloads to disk, handles cancellation and stalled reads, and reports progress through synchronized snapshots. Milestone 3 is in progress. The manager queues jobs and limits concurrent downloads, with per-job cancellation and worker shutdown still pending.
 
 The goal is a reliable local download manager that a separate frontend can control. Build correctness and recovery first, then improve throughput and add advanced features.
 
 ## New-chat handoff
 
-**Current checkpoint.** Milestones 0–2 are complete. The transfer engine can update a `DownloadState` and publish throttled snapshots with rolling speed, percentage, and ETA.
+**Current checkpoint.** Milestones 0–2 are complete. Milestone 3 has synchronized status transitions, a job registry, FIFO claiming, and a scheduler that starts the next queued transfer when a slot opens.
 
 **Working style:** the user is learning Go and generally wants to write the code themselves. Explain one manageable next step, review their changes, and help interpret errors. Implement changes directly when the user explicitly asks to do so.
 
-**Immediate next step.** Add `DownloadState.TransitionTo(next Status) error` in `internal/model/download_state.go`. Under one write lock, check `CanTransitionTo`, apply a valid status change, and update `UpdatedAt`. Test that a rejected transition leaves the record intact and that only one concurrent attempt to transition from queued to downloading succeeds.
+**Immediate next step.** Give each active transfer its own cancelable context. Keep its cancel function in the manager by job ID, and add cancellation for queued and active jobs. Test that canceling one active job lets the engine clean up its partial file and leaves other transfers running.
 
 Important context to preserve:
 
@@ -20,13 +20,13 @@ Important context to preserve:
 - The parent context is supplied by the caller. The engine creates a child with `context.WithCancelCause`, uses it for the request, and checks its cause after copying. An idle timeout cancels the child while leaving the parent active.
 - The engine currently removes partial files on failure or cancellation. Retaining/checkpointing them for pause and resume belongs to later milestones.
 - `download.Error` exposes `Kind`, `Op`, and a wrapped cause. Use `errors.As` for categories/status details and `errors.Is` for cancellation, idle timeout, and filesystem sentinel errors.
-- The running executable exposes only `/healthz`. It creates a shared configured HTTP client but has no download-control API, queue manager, persistence, or frontend integration yet.
+- The running executable exposes only `/healthz`. The scheduler is implemented in `internal/manager` and is exercised by package tests. Wiring it into `cmd/downloader` and exposing download controls are still pending.
 - Correctness tests are in `internal/download/*_test.go`. Allocation benchmarks include the local server; `cmd/memorycheck` instead uses isolated processes. Results and limitations are in [docs/memory-report.md](docs/memory-report.md).
-- The full `go test -race -count=1 ./...` suite passed after the percentage and ETA changes.
+- The full `go test -race -count=1 ./...` suite passed after the percentage and ETA changes. After adding the scheduler, `go test -race -count=1 ./internal/manager ./internal/model` and `go vet ./...` passed.
 
 Suggested opening message for the next chat:
 
-> Read Backend/README.md and inspect the current code. Milestones 0–2 are complete. Guide me through Milestone 3, starting with synchronized status transitions. I want to implement it myself, one step at a time.
+> Read Backend/README.md and inspect the current code. The FIFO scheduler is working in `internal/manager`. Guide me through per-job cancellation, one step at a time.
 
 ## Current progress and next session
 
@@ -45,7 +45,9 @@ Suggested opening message for the next chat:
 - [x] Measure sampled heap occupancy, GC-live heap, and post-GC retained heap in fresh downloader workers with a separate fixture server.
 - [x] Milestone 2: define lifecycle states, test valid and invalid transitions, and report byte progress through synchronized snapshots.
 - [x] Publish progress snapshots at most once per 250 ms during writes, with a final flush and a five-second rolling speed estimate. Include percentage and ETA when the data supports them.
-- [ ] **Next.** Add synchronized status changes, then build the job registry, FIFO queue, and worker limit.
+- [x] Add synchronized status transitions. Tests cover rejected transitions and concurrent claims.
+- [x] Add a job registry, FIFO queue, and active transfer limit. Workers release their slots after successful and failed transfers.
+- [ ] **Next.** Add per-job cancellation, then stop admission and drain workers on shutdown.
 
 The transfer timeout is distinct from the server's keep-alive timeout. Each response body read has a timer; a blocked read cancels the download's child context with `ErrTransferIdleTimeout`. The parent context remains active. The timer runs while waiting on the network reader, not while writing the received bytes to disk.
 
@@ -57,9 +59,9 @@ The [memory measurement report](docs/memory-report.md) records three fresh worke
 
 Resume work in this order:
 
-1. Add and test `DownloadState.TransitionTo`.
-2. Build a manager that owns the job registry and FIFO queue, then enforce the configured `MaxActive` limit.
-3. Run transfers with `DownloadWithState` and one context per active job. Test queuing, cancellation isolation, and worker shutdown.
+1. Add per-job contexts and cancellation. Cover cancellation of queued and active jobs, cleanup, and cancellation isolation.
+2. Add manager shutdown. Stop admitting jobs, cancel active transfers, and wait for cleanup and final status updates.
+3. Wire the manager into `cmd/downloader` with the configured client, `MaxActive`, download directory, and transfer idle timeout. Durable metadata and restart recovery are covered in Milestone 5.
 
 ## Run the backend (Milestone 0)
 
@@ -289,7 +291,7 @@ queued / downloading / pausing / paused / retry_wait / failed -> canceled
 failed -> queued (explicit retry)
 ```
 
-The manager will apply transitions to each job. Later milestones introduce pause checkpoints, remote validators, and retry metadata.
+The manager currently applies the queued, downloading, completed, and failed transitions. Later work introduces cancellation, pause checkpoints, remote validators, and retry metadata.
 
 Run these checks from `Backend/`:
 
@@ -300,15 +302,14 @@ go test -race -v -run '^(TestDownloadWithProgress|TestDownloadWithStatePublishes
 
 Tests verify concurrent snapshot reads, unknown and zero-size responses, allowed lifecycle transitions, notification timing, speed, percentage, and ETA.
 
-## 6. Milestone 3 — Queue and bounded concurrency
+## 6. Milestone 3 — Queue and bounded concurrency (in progress)
 
-- Introduce a manager that owns the job registry and pending queue.
-- Set separate limits for active files and, later, connections per file.
-- Use a context per active job so pause/cancel targets only that job.
-- Never hold the manager lock during network requests, disk operations, or event delivery.
-- Ensure a job cannot be started twice, including during repeated resume requests.
-- Define cancellation cleanup: remove partial data after the worker stops, while retaining a canceled record until the user deletes it.
-- On shutdown, stop admitting work, cancel workers, wait for them, and save consistent metadata.
+- [x] `Manager.Enqueue` rejects duplicate IDs and adds jobs to the FIFO queue. `claimNext` transitions the oldest queued job to `downloading` and reserves a slot under the manager lock.
+- [x] The scheduler runs after an enqueue and after each worker finishes. Workers call `DownloadWithState` outside the manager lock, record `completed` or `failed`, and release their slots.
+- [ ] Use a context per active job. Remove a canceled queued job from the pending queue. Let the transfer engine clean up partial files for active jobs and retain the canceled record.
+- [ ] Stop admitting work on shutdown, cancel active workers, and wait for cleanup and final status updates. Save consistent metadata when persistence is added in Milestone 5.
+
+The current limit applies to active files. Per-file connection limits and repeated resume requests belong to the later resume and parallel-download work. Keep network requests, disk operations, and event delivery outside the manager lock.
 
 **Complete when:** adding more jobs than the active limit leaves excess jobs queued, canceling one does not affect others, and shutdown leaves no running workers.
 
@@ -419,7 +420,7 @@ go test -race ./...
 
 Tests live in `*_test.go` files and use functions such as `func TestDownloadCancellation(t *testing.T)`. `t.Fatal` fails and stops the current test. For an expected failure, assert that the returned error is present (`if err == nil { t.Fatal(...) }`). Directories created with `t.TempDir()` are automatically removed after each test; successful test downloads will not remain on disk afterward. The truncated-response test should leave no output even before that automatic cleanup.
 
-The HTTP integration tests use temporary loopback listeners. They exercise the real transfer function against a local server; they do not start `cmd/downloader`, the future queue manager, or the frontend API. Run them in an environment that permits local listeners.
+The transfer integration tests use temporary loopback listeners to exercise the real transfer function. Run them in an environment that permits local listeners. The manager tests use a controlled HTTP transport to verify FIFO scheduling and that successful and failed transfers both release their slots. Run the manager and model checks with `go test -race -count=1 ./internal/manager ./internal/model`.
 
 Current transfer tests include:
 

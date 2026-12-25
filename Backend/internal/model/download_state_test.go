@@ -3,7 +3,51 @@ package model
 import (
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestDownloadStateRejectedTransitionLeavesRecordUnchanged(t *testing.T) {
+	before := Download{ID: "job-1", Status: StatusQueued, UpdatedAt: time.Unix(1, 0)}
+	state := NewDownloadState(before)
+
+	if err := state.TransitionTo(StatusCompleted); err == nil {
+		t.Fatal("expected queued-to-completed transition to fail")
+	}
+	if after := state.Snapshot(); after != before {
+		t.Errorf("snapshot after rejected transition = %+v, want %+v", after, before)
+	}
+}
+
+func TestDownloadStateConcurrentClaims(t *testing.T) {
+	updatedAt := time.Unix(1, 0)
+	state := NewDownloadState(Download{Status: StatusQueued, UpdatedAt: updatedAt})
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			<-start
+			results <- state.TransitionTo(StatusDownloading)
+		}()
+	}
+	close(start)
+
+	successes := 0
+	for range 2 {
+		if err := <-results; err == nil {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Errorf("successful claims = %d, want 1", successes)
+	}
+	snapshot := state.Snapshot()
+	if snapshot.Status != StatusDownloading {
+		t.Errorf("status = %q, want %q", snapshot.Status, StatusDownloading)
+	}
+	if !snapshot.UpdatedAt.After(updatedAt) {
+		t.Errorf("UpdatedAt = %v, want a time after %v", snapshot.UpdatedAt, updatedAt)
+	}
+}
 
 func TestDownloadStateUpdateProgress(t *testing.T) {
 	state := NewDownloadState(Download{})
