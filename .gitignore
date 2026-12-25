@@ -1,0 +1,7 @@
+# Local backend output and runtime data (default paths are relative to Backend).
+/Backend/downloader
+/Backend/downloader.exe
+/Backend/memorycheck
+/Backend/memorycheck.exe
+/Backend/downloads/
+/Backend/.downloader/

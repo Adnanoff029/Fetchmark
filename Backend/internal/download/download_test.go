@@ -1,0 +1,565 @@
+package download
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Adnanoff029/Downloader/internal/model"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func textResponse(r *http.Request, status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode:    status,
+		Status:        http.StatusText(status),
+		Header:        make(http.Header),
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       r,
+	}
+}
+
+func TestDownloadWithProgress(t *testing.T) {
+	body := strings.Repeat("data", 32*1024)
+	tests := []struct {
+		name       string
+		body       string
+		totalBytes int64
+		totalKnown bool
+	}{
+		{"known size", body, int64(len(body)), true},
+		{"unknown size", body, -1, false},
+		{"empty file", "", 0, true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				response := textResponse(r, http.StatusOK, test.body)
+				response.ContentLength = test.totalBytes
+				return response, nil
+			})}
+
+			state := model.NewDownloadState(model.Download{Status: model.StatusDownloading})
+			var updates []Progress
+			err := DownloadWithProgress(t.Context(), client, "https://example.com/file", t.TempDir(), "file", 30*time.Second, func(update Progress) {
+				updates = append(updates, update)
+				var totalBytes *int64
+				if update.TotalKnown {
+					totalBytes = &update.TotalBytes
+				}
+				state.UpdateProgress(update.DownloadedBytes, totalBytes)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(updates) == 0 {
+				t.Fatal("missing initial progress update")
+			}
+			if updates[0].DownloadedBytes != 0 {
+				t.Errorf("initial progress = %d, want 0", updates[0].DownloadedBytes)
+			}
+			if len(test.body) > 0 && len(updates) < 3 {
+				t.Errorf("got %d updates, want an initial update and multiple write updates", len(updates))
+			}
+			for i, update := range updates {
+				if update.TotalKnown != test.totalKnown || update.TotalBytes != test.totalBytes {
+					t.Errorf("update %d has total %d (known: %t), want %d (known: %t)",
+						i, update.TotalBytes, update.TotalKnown, test.totalBytes, test.totalKnown)
+				}
+				if i > 0 && update.DownloadedBytes <= updates[i-1].DownloadedBytes {
+					t.Errorf("progress = %d after %d, want an increase", update.DownloadedBytes, updates[i-1].DownloadedBytes)
+				}
+			}
+			if final := updates[len(updates)-1].DownloadedBytes; final != int64(len(test.body)) {
+				t.Errorf("final progress = %d, want %d", final, len(test.body))
+			}
+
+			snapshot := state.Snapshot()
+			if snapshot.DownloadedBytes != int64(len(test.body)) {
+				t.Errorf("snapshot downloaded bytes = %d, want %d", snapshot.DownloadedBytes, len(test.body))
+			}
+			if snapshot.TotalBytes == nil {
+				if test.totalKnown {
+					t.Errorf("snapshot total is unknown, want %d", test.totalBytes)
+				}
+			} else if !test.totalKnown || *snapshot.TotalBytes != test.totalBytes {
+				t.Errorf("snapshot total = %d, want %d (known: %t)", *snapshot.TotalBytes, test.totalBytes, test.totalKnown)
+			}
+		})
+	}
+}
+
+func TestDownloadWithStatePublishesFinalSnapshot(t *testing.T) {
+	const body = "downloaded content"
+	dir := t.TempDir()
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return textResponse(r, http.StatusOK, body), nil
+	})}
+	state := model.NewDownloadState(model.Download{
+		SourceURL:   "https://example.com/file",
+		Destination: "file",
+		Status:      model.StatusDownloading,
+	})
+
+	var snapshots []model.ProgressSnapshot
+	var filePublished bool
+	err := DownloadWithState(t.Context(), client, dir, state, 30*time.Second, func(snapshot model.ProgressSnapshot) {
+		snapshots = append(snapshots, snapshot)
+		contents, err := os.ReadFile(filepath.Join(dir, snapshot.Destination))
+		filePublished = err == nil && string(contents) == body
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) < 2 {
+		t.Fatalf("got %d snapshots, want at least the initial and final snapshots", len(snapshots))
+	}
+	if first := snapshots[0]; first.DownloadedBytes != 0 {
+		t.Errorf("initial snapshot has %d downloaded bytes, want 0", first.DownloadedBytes)
+	}
+	final := snapshots[len(snapshots)-1]
+	if final.DownloadedBytes != int64(len(body)) || final.TotalBytes == nil || *final.TotalBytes != int64(len(body)) {
+		t.Errorf("final snapshot should report %d downloaded bytes and the same known total", len(body))
+	}
+	if !filePublished {
+		t.Error("expected the completed file to be available when the final snapshot was published")
+	}
+}
+
+func TestValidateURL(t *testing.T) {
+	for _, source := range []string{
+		"http://example.com/file", "https://example.com/file?q=1",
+		"HTTP://example.com/file", "http://localhost:8080/file", "http://[::1]:8080/file",
+	} {
+		if err := validateURL(source); err != nil {
+			t.Errorf("rejected %q: %v", source, err)
+		}
+	}
+	for _, source := range []string{
+		"", "/file", "//example.com/file", "file:///tmp/file", "ftp://example.com/file",
+		"https:///file", "http:example.com/file", "http://:8080/file", "http://exa mple.com",
+		"http://example.com:", "http://example.com:0", "http://example.com:65536",
+		"http://example.com:bad", "https://example.com/%zz",
+		"http://[invalid]/file", "http://::1/file",
+	} {
+		if err := validateURL(source); err == nil {
+			t.Errorf("accepted invalid URL %q", source)
+		}
+	}
+}
+
+func TestDownloadRejectsInvalidInputBeforeNetwork(t *testing.T) {
+	root := t.TempDir()
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatal("invalid input must not send a request")
+		return nil, errors.New("unexpected network request")
+	})}
+	for _, destination := range []string{"", ".", "..", "../escape", "nested/../../escape", filepath.Join(root, "absolute"), `..\escape`, "bad\x00name"} {
+		t.Run(destination, func(t *testing.T) {
+			if err := Download(context.Background(), client, "https://example.com/file", root, destination, 30*time.Second); err == nil {
+				t.Fatal("accepted invalid destination")
+			}
+		})
+	}
+	if err := Download(context.Background(), client, "ftp://example.com/file", root, "file", 30*time.Second); err == nil {
+		t.Fatal("accepted FTP URL")
+	}
+	if err := Download(context.Background(), client, "https://example.com/file", "", "file", 30*time.Second); err == nil {
+		t.Fatal("accepted empty download directory")
+	}
+}
+
+func TestDownloadNestedDestinationAndNoOverwrite(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return textResponse(r, http.StatusOK, "hello"), nil
+	})}
+	destination := filepath.Join("nested", "file.txt")
+	if err := Download(context.Background(), client, "https://example.com/file", root, destination, 30*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, destination)
+	body, err := os.ReadFile(path)
+	if err != nil || string(body) != "hello" {
+		t.Fatalf("body=%q, err=%v", body, err)
+	}
+	if err := os.WriteFile(path, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Download(context.Background(), client, "https://example.com/file", root, destination, 30*time.Second); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected destination-exists error, got %v", err)
+	} else {
+		requireErrorKind(t, err, KindFilesystem)
+	}
+	body, err = os.ReadFile(path)
+	if err != nil || string(body) != "keep me" {
+		t.Fatalf("existing file changed: body=%q, err=%v", body, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("temporary files left behind: entries=%v, err=%v", entries, err)
+	}
+}
+
+func TestDownloadRejectsSymlinkEscape(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatal("escaping destination must be rejected before the request")
+		return nil, errors.New("unexpected network request")
+	})}
+	if err := Download(context.Background(), client, "https://example.com/file", root, "escape/file", 30*time.Second); err == nil {
+		t.Fatal("accepted symlink outside download directory")
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("outside directory changed: entries=%v, err=%v", entries, err)
+	}
+}
+
+func TestDownloadDoesNotReplaceDestinationSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "original")
+	if err := os.WriteFile(outside, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "file")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return textResponse(r, http.StatusOK, "replacement"), nil
+	})}
+	if err := Download(context.Background(), client, "https://example.com/file", root, "file", 30*time.Second); err == nil {
+		t.Fatal("accepted existing destination symlink")
+	}
+	body, err := os.ReadFile(outside)
+	if err != nil || string(body) != "keep me" {
+		t.Fatalf("external file changed: body=%q, err=%v", body, err)
+	}
+}
+
+func TestDownloadValidatesRedirects(t *testing.T) {
+	for _, target := range []string{"ftp://example.com/file", "https://example.com:65536/file"} {
+		t.Run(target, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				resp := textResponse(r, http.StatusFound, "")
+				resp.Header.Set("Location", target)
+				return resp, nil
+			})}
+			err := Download(context.Background(), client, "https://example.com/start", t.TempDir(), "file", 30*time.Second)
+			requireErrorKind(t, err, KindValidation)
+			if err == nil || !strings.Contains(err.Error(), "invalid redirect") || calls != 1 {
+				t.Fatalf("err=%v, requests=%d; expected redirect rejected before sending", err, calls)
+			}
+		})
+	}
+}
+
+func TestDownloadPreservesRedirectPolicy(t *testing.T) {
+	want := errors.New("custom redirect policy")
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			resp := textResponse(r, http.StatusFound, "")
+			resp.Header.Set("Location", "https://example.com/next")
+			return resp, nil
+		}),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return want },
+	}
+	if err := Download(context.Background(), client, "https://example.com/start", t.TempDir(), "file", 30*time.Second); !errors.Is(err, want) {
+		t.Fatalf("custom redirect policy not preserved: %v", err)
+	} else {
+		requireErrorKind(t, err, KindRedirect)
+	}
+	client.CheckRedirect = nil
+	if err := Download(context.Background(), client, "https://example.com/start", t.TempDir(), "file", 30*time.Second); err == nil || !strings.Contains(err.Error(), "10 redirects") {
+		t.Fatalf("default redirect limit not preserved: %v", err)
+	} else {
+		requireErrorKind(t, err, KindRedirect)
+	}
+	if client.CheckRedirect != nil {
+		t.Fatal("Download changed the shared client")
+	}
+}
+
+func TestDownloadTruncatedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte("incomplete"))
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	err := Download(context.Background(), server.Client(), server.URL, dir, "file.txt", 30*time.Second)
+	if err == nil {
+		t.Fatal("expected an error for an incomplete response")
+	}
+	requireErrorKind(t, err, KindProtocol)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated response lost its underlying cause: %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(entries) != 0 {
+		t.Fatalf("download left files behind : %v", entries)
+	}
+}
+
+func TestDownloadCancellation(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000000")
+		_, _ = w.Write([]byte("starting download"))
+		w.(http.Flusher).Flush()
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	result := make(chan error, 1)
+
+	go func() {
+		result <- Download(ctx, server.Client(), server.URL, dir, "file.txt", 30*time.Second)
+	}()
+
+	select {
+	case <-started:
+		cancel()
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not start")
+	}
+
+	select {
+	case err := <-result:
+		requireErrorKind(t, err, KindCanceled)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Cancelled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("downlaod did not stop after cancellation")
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("download left files behind: %v", entries)
+	}
+}
+
+func TestDownloadIdleTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000000")
+		_, _ = w.Write([]byte("starting download"))
+		w.(http.Flusher).Flush()
+		// Leave the body incomplete until the client's idle timeout cancels it.
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	// The safety deadline bounds the test but must not cause the expected error.
+	// Cancel before closing the server, including when an assertion fails.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	err := Download(ctx, server.Client(), server.URL, dir, "file.txt", 100*time.Millisecond)
+	if !errors.Is(err, ErrTransferIdleTimeout) {
+		t.Fatalf("expected transfer idle timeout, got %v", err)
+	}
+	requireErrorKind(t, err, KindTimeout)
+	if ctx.Err() != nil {
+		t.Fatalf("idle timeout must not cancel the parent context: %v", ctx.Err())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("stalled download left files behind: %v", entries)
+	}
+}
+
+func TestDownloadContinuesWithProgress(t *testing.T) {
+	const (
+		idleTimeout = time.Second
+		interval    = 100 * time.Millisecond
+		chunks      = 20
+		payload     = "data"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(chunks*len(payload)))
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for range chunks {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+			}
+			if _, err := io.WriteString(w, payload); err != nil {
+				return
+			}
+			// Deliver each small chunk immediately instead of buffering the body
+			// until the handler returns. Individual waits stay below the timeout.
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer server.Close()
+	client := server.Client()
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+
+	started := time.Now()
+	err := Download(ctx, client, server.URL, dir, "file.txt", idleTimeout)
+	if err != nil {
+		t.Fatalf("download with continued progress failed: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed <= idleTimeout {
+		t.Fatalf("test transfer lasted %v; it must exceed the %v idle timeout", elapsed, idleTimeout)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent context should remain active: %v", ctx.Err())
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "file.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Repeat(payload, chunks); string(body) != want {
+		t.Fatalf("downloaded contents = %q, want %q", body, want)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "file.txt" {
+		t.Fatalf("expected only the completed file, got %v", entries)
+	}
+}
+
+func TestDownloadRejectsInvalidIdleTimeout(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatal("invalid idle timeout must be rejected before sending a request")
+		return nil, errors.New("unexpected request")
+	})}
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			if err := Download(t.Context(), client, "https://example.com/file", t.TempDir(), "file.txt", timeout); err == nil {
+				t.Fatal("expected an error for a non-positive transfer idle timeout")
+			}
+		})
+	}
+}
+
+func TestDownloadRejectsHTTPError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "file not found", http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	err := Download(ctx, server.Client(), server.URL, dir, "file.txt", 30*time.Second)
+
+	if err == nil {
+		t.Fatal("expected an error for HTTP 404")
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("HTTP error left file behind : %v", entries)
+	}
+
+}
+
+func TestDownloadUnknownLength(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte("Hello World"))
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	err := Download(ctx, server.Client(), server.URL, dir, "file.txt", 30*time.Second)
+	if err != nil {
+		t.Fatalf("Download Failed : %v", err)
+	}
+
+	body, err := os.ReadFile(filepath.Join(dir, "file.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(body) != "Hello World" {
+		t.Fatalf("Unexpected content : %q", body)
+	}
+}
+
+func TestDownloadLargeFile(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(64*1024*1024))
+		buffer := make([]byte, 32*1024)
+		for range 2048 {
+			if _, err := w.Write(buffer); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	err := Download(ctx, server.Client(), server.URL, dir, "file.txt", 30*time.Second)
+	if err != nil {
+		t.Fatalf("download failed : %v", err)
+	}
+
+	info, err := os.Stat(filepath.Join(dir, "file.txt"))
+	if err != nil {
+		t.Fatalf("Unexpected error : %v", err)
+	}
+
+	if info.Size() != 64*1024*1024 {
+		t.Fatalf("File size is not correct : %v", info.Size())
+	}
+
+}
