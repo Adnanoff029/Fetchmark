@@ -22,7 +22,7 @@ type Manager struct {
 	client        *http.Client
 	downloadDir   string
 	idleTimeout   time.Duration
-	activeCancels map[string]context.CancelFunc
+	activeCancels map[string]context.CancelCauseFunc
 	closed        bool
 	wg            sync.WaitGroup
 }
@@ -35,7 +35,7 @@ func NewManager(maxActive int, client *http.Client, downloadDir string, idleTime
 		client:        client,
 		downloadDir:   downloadDir,
 		idleTimeout:   idleTimeout,
-		activeCancels: make(map[string]context.CancelFunc),
+		activeCancels: make(map[string]context.CancelCauseFunc),
 		closed:        false,
 	}
 }
@@ -87,33 +87,44 @@ func (m *Manager) startAvailable() {
 	}
 }
 
-// Cancel removes a queued job or asks its active worker to stop. Active jobs
-// retain their slot until the transfer returns and its cleanup is complete.
+// Cancel removes a queued or paused job or asks its active worker to stop.
 func (m *Manager) Cancel(id string) error {
 	m.mu.Lock()
-	if cancel := m.activeCancels[id]; cancel != nil {
-		m.mu.Unlock()
-		cancel()
-		return nil
-	}
-	defer m.mu.Unlock()
-
 	state := m.registry[id]
 	if state == nil {
+		m.mu.Unlock()
 		return fmt.Errorf("download %q not found", id)
 	}
-	if index := slices.Index(m.queue, id); index >= 0 {
-		if err := state.TransitionTo(model.StatusCanceled); err != nil {
-			return fmt.Errorf("cancel download %q: %w", id, err)
+	job := state.Snapshot()
+	if cancel := m.activeCancels[id]; cancel != nil {
+		if job.Status == model.StatusPausing || job.Status == model.StatusPaused {
+			m.mu.Unlock()
+			return fmt.Errorf("download %q is still finishing its pause", id)
 		}
+		cancel(nil)
+		m.mu.Unlock()
+		return nil
+	}
+	if job.Status == model.StatusCanceled {
+		m.mu.Unlock()
+		return nil
+	}
+	if job.Status != model.StatusQueued && job.Status != model.StatusPaused {
+		m.mu.Unlock()
+		return fmt.Errorf("cannot cancel download %q in status %q", id, job.Status)
+	}
+	if err := state.TransitionTo(model.StatusCanceled); err != nil {
+		m.mu.Unlock()
+		return fmt.Errorf("cancel download %q: %w", id, err)
+	}
+	if index := slices.Index(m.queue, id); index >= 0 {
 		m.queue = slices.Delete(m.queue, index, index+1)
-		return nil
 	}
-	status := state.Snapshot().Status
-	if status == model.StatusCanceled {
-		return nil
+	m.mu.Unlock()
+	if err := download.DiscardPartial(m.downloadDir, job.Destination, job.Checkpoint); err != nil {
+		return fmt.Errorf("remove partial for canceled download %q: %w", id, err)
 	}
-	return fmt.Errorf("cannot cancel download %q in status %q", id, status)
+	return nil
 }
 
 func (m *Manager) run(ctx context.Context, state *model.DownloadState) {
@@ -130,12 +141,22 @@ func (m *Manager) run(ctx context.Context, state *model.DownloadState) {
 		}
 	}
 
+	job := state.Snapshot()
+	paused := errors.Is(err, download.ErrPauseRequested) && job.Status == model.StatusPaused
+	if !paused && (status == model.StatusFailed || status == model.StatusCanceled) {
+		if err := download.DiscardPartial(m.downloadDir, job.Destination, job.Checkpoint); err != nil {
+			slog.Error("could not remove partial file", "download", id, "error", err)
+		}
+	}
 	m.mu.Lock()
-	transitionErr := state.TransitionTo(status)
+	var transitionErr error
+	if !paused {
+		transitionErr = state.TransitionTo(status)
+	}
 	cancel := m.activeCancels[id]
 	delete(m.activeCancels, id)
 	m.mu.Unlock()
-	cancel()
+	cancel(nil)
 	if transitionErr != nil {
 		slog.Error("could not record download outcome", "error", transitionErr)
 	}
@@ -158,7 +179,7 @@ func (m *Manager) claimNext() (context.Context, *model.DownloadState, error) {
 	m.wg.Add(1)
 	m.queue[0] = ""
 	m.queue = m.queue[1:]
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	m.activeCancels[id] = cancel
 
 	return ctx, state, nil
@@ -168,15 +189,70 @@ func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	m.closed = true
 
-	cancels := make([]context.CancelFunc, 0, len(m.activeCancels))
+	cancels := make([]context.CancelCauseFunc, 0, len(m.activeCancels))
 	for _, cancel := range m.activeCancels {
 		cancels = append(cancels, cancel)
 	}
 	m.mu.Unlock()
 
 	for _, cancel := range cancels {
-		cancel()
+		cancel(nil)
 	}
 
 	m.wg.Wait()
+}
+
+// Pause asks a running worker to checkpoint its transfer and release its slot.
+func (m *Manager) Pause(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("the manager is closed")
+	}
+	state := m.registry[id]
+	if state == nil {
+		return fmt.Errorf("download state %q not found", id)
+	}
+	cancel := m.activeCancels[id]
+	if cancel == nil {
+		return fmt.Errorf("cannot pause download %q in status %q", id, state.Snapshot().Status)
+	}
+	err := state.TransitionTo(model.StatusPausing)
+	if err != nil {
+		return fmt.Errorf("not able to pause the download %q: %w", id, err)
+	}
+	cancel(download.ErrPauseRequested)
+	return nil
+}
+
+// Resume requeues a paused download at the end of the FIFO.
+func (m *Manager) Resume(id string) error {
+	if err := m.requeuePaused(id); err != nil {
+		return err
+	}
+	m.startAvailable()
+	return nil
+}
+
+func (m *Manager) requeuePaused(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("the manager is closed")
+	}
+	state := m.registry[id]
+	if state == nil {
+		return fmt.Errorf("download %q not found", id)
+	}
+	if m.activeCancels[id] != nil {
+		return fmt.Errorf("download %q still has an active worker", id)
+	}
+	if status := state.Snapshot().Status; status != model.StatusPaused {
+		return fmt.Errorf("cannot resume download %q in status %q", id, status)
+	}
+	if err := state.TransitionTo(model.StatusQueued); err != nil {
+		return fmt.Errorf("resume download %q: %w", id, err)
+	}
+	m.queue = append(m.queue, id)
+	return nil
 }

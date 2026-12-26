@@ -31,6 +31,104 @@ func textResponse(r *http.Request, status int, body string) *http.Response {
 	}
 }
 
+func TestCheckpointFromResponse(t *testing.T) {
+	tests := []struct {
+		name          string
+		contentLength int64
+		etags         []string
+		encodings     []string
+		uncompressed  bool
+		want          model.ResumeCheckpoint
+	}{
+		{
+			name:          "strong ETag",
+			contentLength: 10,
+			etags:         []string{`"v1"`},
+			want:          model.ResumeCheckpoint{TotalBytes: 10, TotalKnown: true, IfRange: `"v1"`},
+		},
+		{
+			name:  "empty file with weak ETag",
+			etags: []string{`W/"v1"`},
+			want:  model.ResumeCheckpoint{TotalKnown: true},
+		},
+		{
+			name:          "unknown size without ETag",
+			contentLength: -1,
+		},
+		{
+			name:          "repeated ETag headers",
+			contentLength: 10,
+			etags:         []string{`"v1"`, `"v2"`},
+			want:          model.ResumeCheckpoint{TotalBytes: 10, TotalKnown: true},
+		},
+		{
+			name:          "combined ETag values",
+			contentLength: 10,
+			etags:         []string{`"v1", "v2"`},
+			want:          model.ResumeCheckpoint{TotalBytes: 10, TotalKnown: true},
+		},
+		{
+			name:          "comma inside a single tag",
+			contentLength: -1,
+			etags:         []string{`"v1,v2"`},
+			want:          model.ResumeCheckpoint{IfRange: `"v1,v2"`},
+		},
+		{
+			name:  "empty quoted tag",
+			etags: []string{`""`},
+			want:  model.ResumeCheckpoint{TotalKnown: true, IfRange: `""`},
+		},
+		{
+			name:          "explicit identity encoding",
+			contentLength: 10,
+			etags:         []string{`"v1"`},
+			encodings:     []string{"Identity"},
+			want:          model.ResumeCheckpoint{TotalBytes: 10, TotalKnown: true, IfRange: `"v1"`},
+		},
+		{
+			name:          "gzip encoding",
+			contentLength: 10,
+			etags:         []string{`"v1"`},
+			encodings:     []string{"gzip"},
+			want:          model.ResumeCheckpoint{TotalBytes: 10, TotalKnown: true},
+		},
+		{
+			name:          "transport decompressed response",
+			contentLength: -1,
+			etags:         []string{`"v1"`},
+			uncompressed:  true,
+		},
+		{
+			name:          "repeated encoding headers",
+			contentLength: 10,
+			etags:         []string{`"v1"`},
+			encodings:     []string{"identity", "identity"},
+			want:          model.ResumeCheckpoint{TotalBytes: 10, TotalKnown: true},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			response := &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        make(http.Header),
+				ContentLength: test.contentLength,
+				Uncompressed:  test.uncompressed,
+			}
+			for _, etag := range test.etags {
+				response.Header.Add("ETag", etag)
+			}
+			for _, encoding := range test.encodings {
+				response.Header.Add("Content-Encoding", encoding)
+			}
+
+			if got := checkpointFromResponse(response); got != test.want {
+				t.Errorf("checkpointFromResponse() = %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestDownloadWithProgress(t *testing.T) {
 	body := strings.Repeat("data", 32*1024)
 	tests := []struct {
@@ -47,6 +145,9 @@ func TestDownloadWithProgress(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if got := r.Header.Values("Accept-Encoding"); len(got) != 0 {
+					t.Errorf("Accept-Encoding = %q, want no explicit header", got)
+				}
 				response := textResponse(r, http.StatusOK, test.body)
 				response.ContentLength = test.totalBytes
 				return response, nil
@@ -106,6 +207,9 @@ func TestDownloadWithStatePublishesFinalSnapshot(t *testing.T) {
 	const body = "downloaded content"
 	dir := t.TempDir()
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if got := r.Header.Get("Accept-Encoding"); got != "identity" {
+			t.Errorf("Accept-Encoding = %q, want %q", got, "identity")
+		}
 		return textResponse(r, http.StatusOK, body), nil
 	})}
 	state := model.NewDownloadState(model.Download{
@@ -136,6 +240,420 @@ func TestDownloadWithStatePublishesFinalSnapshot(t *testing.T) {
 	}
 	if !filePublished {
 		t.Error("expected the completed file to be available when the final snapshot was published")
+	}
+}
+
+func TestDownloadWithStateResumesPartial(t *testing.T) {
+	const prefix = "abcd"
+	const suffix = "efghij"
+	const etag = `"v1"`
+	const total = int64(len(prefix) + len(suffix))
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	partial := filepath.Join("nested", ".download-test.part")
+	destination := filepath.Join("nested", "file")
+	if err := os.WriteFile(filepath.Join(dir, partial), []byte(prefix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for name, want := range map[string]string{
+			"Accept-Encoding": "identity",
+			"Range":           "bytes=4-",
+			"If-Range":        etag,
+		} {
+			if got := r.Header.Get(name); got != want {
+				t.Errorf("%s = %q, want %q", name, got, want)
+			}
+		}
+		w.Header().Set("ETag", etag)
+		http.ServeContent(w, r, "file", time.Time{}, strings.NewReader(prefix+suffix))
+	}))
+	defer server.Close()
+	state := model.NewDownloadState(model.Download{
+		SourceURL:       server.URL,
+		Destination:     destination,
+		Status:          model.StatusDownloading,
+		DownloadedBytes: int64(len(prefix)),
+		Checkpoint: &model.ResumeCheckpoint{
+			PartialPath:  partial,
+			WrittenBytes: int64(len(prefix)),
+			IfRange:      etag,
+			ResponseURL:  server.URL,
+		},
+	})
+
+	var snapshots []model.ProgressSnapshot
+	err := DownloadWithState(t.Context(), server.Client(), dir, state, 30*time.Second, func(snapshot model.ProgressSnapshot) {
+		snapshots = append(snapshots, snapshot)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, destination)); err != nil || string(data) != prefix+suffix {
+		t.Errorf("published file = %q, error = %v, want %q", data, err, prefix+suffix)
+	}
+	if _, err := os.Stat(filepath.Join(dir, partial)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat retained partial: %v, want file not found", err)
+	}
+	if len(snapshots) == 0 {
+		t.Fatal("expected a final progress snapshot")
+	}
+	last := snapshots[len(snapshots)-1]
+	if last.DownloadedBytes != total || last.TotalBytes == nil || *last.TotalBytes != total {
+		t.Errorf("final snapshot = %+v, want %d downloaded bytes and a known total of %d", last, total, total)
+	}
+}
+
+func TestDownloadWithStateRestartsOnFullResponse(t *testing.T) {
+	const prefix = "abcd"
+	const replacement = "0123456789"
+	const oldETag = `"v1"`
+	const partial = ".download-test.part"
+	const destination = "file"
+	const existing = "existing file"
+	for _, test := range []struct {
+		name           string
+		length         int64
+		hasDestination bool
+		wantErr        error
+	}{
+		{name: "full replacement", length: int64(len(replacement))},
+		{name: "truncated replacement", length: int64(len(replacement)) + 1, wantErr: io.ErrUnexpectedEOF},
+		{name: "existing destination", length: int64(len(replacement)), hasDestination: true, wantErr: os.ErrExist},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			partialPath := filepath.Join(dir, partial)
+			finalPath := filepath.Join(dir, destination)
+			if err := os.WriteFile(partialPath, []byte(prefix), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if test.hasDestination {
+				if err := os.WriteFile(finalPath, []byte(existing), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state := model.NewDownloadState(model.Download{
+				SourceURL:       "https://example.com/file",
+				Destination:     destination,
+				Status:          model.StatusDownloading,
+				DownloadedBytes: int64(len(prefix)),
+				Checkpoint: &model.ResumeCheckpoint{
+					PartialPath:  partial,
+					WrittenBytes: int64(len(prefix)),
+					IfRange:      oldETag,
+				},
+			})
+			requests := 0
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				if got := r.Header.Get("Range"); got != "bytes=4-" {
+					t.Errorf("Range = %q, want bytes=4-", got)
+				}
+				if got := r.Header.Get("If-Range"); got != oldETag {
+					t.Errorf("If-Range = %q, want %q", got, oldETag)
+				}
+				response := textResponse(r, http.StatusOK, replacement)
+				response.ContentLength = test.length
+				response.Header.Set("ETag", `"v2"`)
+				return response, nil
+			})}
+
+			var snapshots []model.ProgressSnapshot
+			err := DownloadWithState(t.Context(), client, dir, state, 30*time.Second, func(snapshot model.ProgressSnapshot) {
+				snapshots = append(snapshots, snapshot)
+			})
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("download error = %v, want %v", err, test.wantErr)
+			}
+			if requests != 1 {
+				t.Errorf("sent %d GET requests, want 1", requests)
+			}
+			if len(snapshots) == 0 || snapshots[0].DownloadedBytes != 0 {
+				t.Errorf("expected fallback progress to start at byte zero, got %+v", snapshots)
+			}
+
+			data, err := os.ReadFile(partialPath)
+			if test.wantErr == nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("read old partial: %v, want file not found", err)
+				}
+			} else if err != nil || string(data) != prefix {
+				t.Errorf("old partial = %q, error = %v, want %q", data, err, prefix)
+			}
+
+			data, err = os.ReadFile(finalPath)
+			switch {
+			case test.hasDestination:
+				if err != nil || string(data) != existing {
+					t.Errorf("existing destination = %q, error = %v, want %q", data, err, existing)
+				}
+			case test.wantErr != nil:
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("read final file after error: %v, want file not found", err)
+				}
+			default:
+				if err != nil || string(data) != replacement {
+					t.Errorf("published file = %q, error = %v, want %q", data, err, replacement)
+				}
+			}
+		})
+	}
+}
+
+func TestDownloadWithStateRetriesUnusableRange(t *testing.T) {
+	const partial = ".download-test.part"
+	const fullBody = "0123456789"
+	for _, test := range []struct {
+		name         string
+		status       int
+		contentRange string
+		body         string
+		etag         string
+	}{
+		{name: "unsatisfiable range", status: http.StatusRequestedRangeNotSatisfiable, contentRange: "bytes */4"},
+		{name: "malformed range", status: http.StatusPartialContent, contentRange: "bytes 3-9/10", body: "3456789"},
+		{name: "different validator", status: http.StatusPartialContent, contentRange: "bytes 4-9/10", body: "456789", etag: `"v2"`},
+		{name: "short range body", status: http.StatusPartialContent, contentRange: "bytes 4-9/10", body: "45678"},
+		{name: "oversized range body", status: http.StatusPartialContent, contentRange: "bytes 4-9/10", body: "4567890"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			partialPath := filepath.Join(dir, partial)
+			if err := os.WriteFile(partialPath, []byte("abcd"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			state := model.NewDownloadState(model.Download{
+				SourceURL: "https://example.com/file", Destination: "file", Status: model.StatusDownloading,
+				Checkpoint: &model.ResumeCheckpoint{PartialPath: partial, WrittenBytes: 4, IfRange: `"v1"`},
+			})
+			requests := 0
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				switch requests {
+				case 1:
+					if r.Header.Get("Range") != "bytes=4-" || r.Header.Get("If-Range") != `"v1"` {
+						t.Errorf("first request lacks the saved range and validator: %v", r.Header)
+					}
+					response := textResponse(r, test.status, test.body)
+					response.ContentLength = -1
+					response.Header.Set("Content-Range", test.contentRange)
+					if test.etag != "" {
+						response.Header.Set("ETag", test.etag)
+					}
+					return response, nil
+				case 2:
+					if r.Header.Get("Range") != "" || r.Header.Get("If-Range") != "" || r.Header.Get("Accept-Encoding") != "identity" {
+						t.Errorf("unexpected restart headers: %v", r.Header)
+					}
+					if data, err := os.ReadFile(partialPath); err != nil || string(data) != "abcd" {
+						t.Errorf("old partial during restart = %q, error = %v", data, err)
+					}
+					return textResponse(r, http.StatusOK, fullBody), nil
+				default:
+					t.Fatal("sent more than one fallback request")
+					return nil, errors.New("unexpected request")
+				}
+			})}
+
+			if err := DownloadWithState(t.Context(), client, dir, state, time.Second, nil); err != nil {
+				t.Fatal(err)
+			}
+			if requests != 2 {
+				t.Errorf("GET requests = %d, want 2", requests)
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "file")); err != nil || string(data) != fullBody {
+				t.Errorf("published file = %q, error = %v, want %q", data, err, fullBody)
+			}
+			if _, err := os.Stat(partialPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stat old partial = %v, want file not found", err)
+			}
+		})
+	}
+}
+
+func TestDownloadWithStateScopesRangeToSavedURL(t *testing.T) {
+	const partial = ".download-test.part"
+	const source = "https://example.com/source"
+	const savedURL = "https://example.com/saved"
+	const movedURL = "https://example.com/moved"
+	const replacement = "0123456789"
+	for _, target := range []string{savedURL, movedURL} {
+		t.Run(target, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, partial), []byte("abcd"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			state := model.NewDownloadState(model.Download{
+				SourceURL: source, Destination: "file", Status: model.StatusDownloading,
+				Checkpoint: &model.ResumeCheckpoint{
+					PartialPath: partial, WrittenBytes: 4, IfRange: `"v1"`, ResponseURL: savedURL,
+				},
+			})
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.String() == source {
+					if r.Header.Get("Range") != "" || r.Header.Get("If-Range") != "" {
+						t.Errorf("sent range headers to the redirect source: %v", r.Header)
+					}
+					response := textResponse(r, http.StatusFound, "")
+					response.Header.Set("Location", target)
+					return response, nil
+				}
+				if target == savedURL {
+					if r.Header.Get("Range") != "bytes=4-" || r.Header.Get("If-Range") != `"v1"` {
+						t.Errorf("saved URL missing range headers: %v", r.Header)
+					}
+					response := textResponse(r, http.StatusPartialContent, "efghij")
+					response.Header.Set("Content-Range", "bytes 4-9/10")
+					return response, nil
+				}
+				if r.Header.Get("Range") != "" || r.Header.Get("If-Range") != "" {
+					t.Errorf("sent range headers to a different target: %v", r.Header)
+				}
+				return textResponse(r, http.StatusOK, replacement), nil
+			})}
+
+			if err := DownloadWithState(t.Context(), client, dir, state, time.Second, nil); err != nil {
+				t.Fatal(err)
+			}
+			want := replacement
+			if target == savedURL {
+				want = "abcdefghij"
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "file")); err != nil || string(data) != want {
+				t.Errorf("published file = %q, error = %v, want %q", data, err, want)
+			}
+		})
+	}
+}
+
+func TestDownloadPauseBeforePartialFile(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		startRequest bool
+	}{
+		{name: "before request"},
+		{name: "during request", startRequest: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			if !test.startRequest {
+				cancel(ErrPauseRequested)
+			}
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if !test.startRequest {
+					t.Fatal("request started after pause")
+				}
+				cancel(ErrPauseRequested)
+				return nil, r.Context().Err()
+			})}
+			state := model.NewDownloadState(model.Download{
+				SourceURL:   "https://example.com/file",
+				Destination: "file",
+				Status:      model.StatusPausing,
+			})
+
+			err := DownloadWithState(ctx, client, dir, state, 30*time.Second, nil)
+			if !errors.Is(err, ErrPauseRequested) {
+				t.Fatalf("download error = %v, want ErrPauseRequested", err)
+			}
+			snapshot := state.Snapshot()
+			if snapshot.Status != model.StatusPaused || snapshot.Checkpoint == nil ||
+				*snapshot.Checkpoint != (model.ResumeCheckpoint{}) {
+				t.Fatalf("expected a paused job with an empty checkpoint, got %+v (checkpoint: %+v)", snapshot, snapshot.Checkpoint)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("expected an empty download directory, got %v", entries)
+			}
+		})
+	}
+}
+
+func TestDownloadPauseRetainsPartialOnlyWithState(t *testing.T) {
+	const sourceURL = "https://example.com/file"
+	const destination = "file"
+	const partial = "first chunk"
+	const etag = `"v1"`
+
+	for _, test := range []struct {
+		name      string
+		withState bool
+	}{
+		{name: "state-backed transfer", withState: true},
+		{name: "plain progress transfer"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Etag": {etag}},
+					Body:          reader,
+					ContentLength: int64(len(partial)) * 2,
+					Request:       r,
+				}, nil
+			})}
+
+			go func() {
+				if _, err := io.WriteString(writer, partial); err != nil {
+					writer.CloseWithError(err)
+					return
+				}
+				cancel(ErrPauseRequested)
+				writer.CloseWithError(ErrPauseRequested)
+			}()
+
+			state := model.NewDownloadState(model.Download{
+				SourceURL: sourceURL, Destination: destination, Status: model.StatusPausing,
+			})
+			var err error
+			if test.withState {
+				err = DownloadWithState(ctx, client, dir, state, 30*time.Second, nil)
+			} else {
+				err = DownloadWithProgress(ctx, client, sourceURL, dir, destination, 30*time.Second, func(Progress) {})
+			}
+			if !errors.Is(err, ErrPauseRequested) {
+				t.Fatalf("download error = %v, want ErrPauseRequested", err)
+			}
+
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !test.withState {
+				if len(entries) != 0 {
+					t.Fatalf("plain transfer left files behind: %v", entries)
+				}
+				return
+			}
+			snapshot := state.Snapshot()
+			checkpoint := snapshot.Checkpoint
+			if snapshot.Status != model.StatusPaused || checkpoint == nil {
+				t.Fatalf("expected a paused job with a checkpoint, got %+v", snapshot)
+			}
+			if checkpoint.WrittenBytes != int64(len(partial)) || checkpoint.IfRange != etag {
+				t.Fatalf("unexpected checkpoint: %+v", checkpoint)
+			}
+			if len(entries) != 1 || entries[0].Name() != checkpoint.PartialPath || checkpoint.PartialPath == destination {
+				t.Fatalf("expected only the checkpoint file %q, got %v", checkpoint.PartialPath, entries)
+			}
+			body, err := os.ReadFile(filepath.Join(dir, checkpoint.PartialPath))
+			if err != nil || string(body) != partial {
+				t.Fatalf("partial file = %q, error = %v, want %q", body, err, partial)
+			}
+		})
 	}
 }
 

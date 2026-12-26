@@ -2,6 +2,15 @@ package model
 
 import "time"
 
+type ResumeCheckpoint struct {
+	PartialPath  string
+	WrittenBytes int64
+	TotalBytes   int64
+	TotalKnown   bool
+	IfRange      string
+	ResponseURL  string
+}
+
 type Download struct {
 	ID              string
 	SourceURL       string
@@ -11,6 +20,7 @@ type Download struct {
 	TotalBytes      *int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	Checkpoint      *ResumeCheckpoint
 }
 
 type Status string
@@ -33,7 +43,7 @@ func (s Status) CanTransitionTo(next Status) bool {
 	case StatusDownloading:
 		return next == StatusCompleted || next == StatusPausing || next == StatusRetryWait || next == StatusFailed || next == StatusCanceled
 	case StatusPausing:
-		return next == StatusPaused || next == StatusCanceled
+		return next == StatusPaused || next == StatusCanceled || next == StatusCompleted || next == StatusFailed
 	case StatusPaused, StatusRetryWait, StatusFailed:
 		return next == StatusQueued || next == StatusCanceled
 	default:

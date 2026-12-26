@@ -192,6 +192,198 @@ func TestCancelCleansPartialAndLeavesOtherJobsRunning(t *testing.T) {
 	}
 }
 
+func TestPauseRetainsPartialAndStartsNextJob(t *testing.T) {
+	dir := t.TempDir()
+	const chunk = "data"
+	const etag = `"v1"`
+	synctest.Test(t, func(t *testing.T) {
+		client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			var body io.Reader = strings.NewReader(chunk)
+			size := int64(len(chunk))
+			if request.URL.Path == "/active" {
+				size *= 2
+				body = io.MultiReader(body, readFunc(func([]byte) (int, error) {
+					<-request.Context().Done()
+					return 0, request.Context().Err()
+				}))
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Etag": {etag}},
+				Body:          io.NopCloser(body),
+				ContentLength: size,
+			}, nil
+		})}
+		m := NewManager(1, client, dir, time.Second)
+		defer m.Shutdown()
+		for _, id := range []string{"active", "next"} {
+			if err := m.Enqueue(id, "https://example.com/"+id, id+".bin"); err != nil {
+				t.Fatalf("enqueue %q: %v", id, err)
+			}
+		}
+
+		synctest.Wait()
+		if job := m.registry["active"].Snapshot(); job.Status != model.StatusDownloading || job.DownloadedBytes != int64(len(chunk)) {
+			t.Fatalf("expected active job with one chunk written, got %+v", job)
+		}
+		if got := m.registry["next"].Snapshot().Status; got != model.StatusQueued {
+			t.Fatalf("next job status = %q before pause, want queued", got)
+		}
+		if err := m.Pause("active"); err != nil {
+			t.Fatal(err)
+		}
+
+		synctest.Wait()
+		job := m.registry["active"].Snapshot()
+		checkpoint := job.Checkpoint
+		if job.Status != model.StatusPaused || checkpoint == nil {
+			t.Fatalf("expected paused job with a checkpoint, got %+v", job)
+		}
+		if !filepath.IsLocal(checkpoint.PartialPath) || checkpoint.WrittenBytes != int64(len(chunk)) ||
+			!checkpoint.TotalKnown || checkpoint.TotalBytes != 2*int64(len(chunk)) || checkpoint.IfRange != etag {
+			t.Fatalf("unexpected checkpoint: %+v", checkpoint)
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, checkpoint.PartialPath)); err != nil || string(data) != chunk {
+			t.Errorf("retained data = %q, error = %v, want %q", data, err, chunk)
+		}
+		if _, err := os.Stat(filepath.Join(dir, job.Destination)); !os.IsNotExist(err) {
+			t.Errorf("stat paused job destination: %v, want file not found", err)
+		}
+		if got := m.registry["next"].Snapshot().Status; got != model.StatusCompleted {
+			t.Errorf("next job status = %q after pause, want completed", got)
+		}
+	})
+}
+
+func TestResumeQueuesAndCanPauseAgain(t *testing.T) {
+	dir := t.TempDir()
+	const etag = `"v1"`
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{}, 1)
+		var ranges []string
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/next" {
+				select {
+				case <-release:
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			}
+			rangeHeader := r.Header.Get("Range")
+			ranges = append(ranges, rangeHeader)
+			if rangeHeader != "" && r.Header.Get("If-Range") != etag {
+				t.Errorf("If-Range = %q, want %q", r.Header.Get("If-Range"), etag)
+			}
+			response := &http.Response{Header: http.Header{"Etag": {etag}}}
+			var body io.Reader
+			switch rangeHeader {
+			case "":
+				response.StatusCode, response.ContentLength = http.StatusOK, 12
+				body = strings.NewReader("abcd")
+			case "bytes=4-":
+				response.StatusCode, response.ContentLength = http.StatusPartialContent, 8
+				response.Header.Set("Content-Range", "bytes 4-11/12")
+				body = strings.NewReader("efgh")
+			case "bytes=8-":
+				response.StatusCode, response.ContentLength = http.StatusPartialContent, 4
+				response.Header.Set("Content-Range", "bytes 8-11/12")
+				response.Body = io.NopCloser(strings.NewReader("ijkl"))
+				return response, nil
+			default:
+				t.Errorf("unexpected range %q", rangeHeader)
+				return &http.Response{StatusCode: http.StatusBadRequest, Body: http.NoBody}, nil
+			}
+			response.Body = io.NopCloser(io.MultiReader(body, readFunc(func([]byte) (int, error) {
+				<-r.Context().Done()
+				return 0, r.Context().Err()
+			})))
+			return response, nil
+		})}
+		m := NewManager(1, client, dir, time.Second)
+		defer m.Shutdown()
+		for _, id := range []string{"active", "next"} {
+			if err := m.Enqueue(id, "https://example.com/"+id, id+".bin"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		if err := m.Pause("active"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		first := m.registry["active"].Snapshot()
+		if first.Status != model.StatusPaused || first.Checkpoint == nil || first.Checkpoint.WrittenBytes != 4 {
+			t.Fatalf("unexpected first pause: %+v", first)
+		}
+		if err := m.Resume("active"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := m.registry["active"].Snapshot().Status; got != model.StatusQueued {
+			t.Fatalf("resumed job status with occupied slot = %q, want queued", got)
+		}
+		release <- struct{}{}
+		synctest.Wait()
+		if job := m.registry["active"].Snapshot(); job.Status != model.StatusDownloading || job.DownloadedBytes != 8 {
+			t.Fatalf("expected resumed job at byte 8, got %+v", job)
+		}
+		if err := m.Pause("active"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		second := m.registry["active"].Snapshot()
+		if second.Status != model.StatusPaused || second.Checkpoint == nil || second.Checkpoint.WrittenBytes != 8 ||
+			second.Checkpoint.PartialPath != first.Checkpoint.PartialPath {
+			t.Fatalf("unexpected second pause: %+v", second)
+		}
+		partialPath := filepath.Join(dir, second.Checkpoint.PartialPath)
+		if data, err := os.ReadFile(partialPath); err != nil || string(data) != "abcdefgh" {
+			t.Fatalf("second partial = %q, error = %v", data, err)
+		}
+
+		if err := m.Resume("active"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if job := m.registry["active"].Snapshot(); job.Status != model.StatusCompleted || job.Checkpoint != nil || job.DownloadedBytes != 12 {
+			t.Errorf("unexpected completed job: %+v", job)
+		}
+		if !slices.Equal(ranges, []string{"", "bytes=4-", "bytes=8-"}) {
+			t.Errorf("ranges = %q, want fresh GET followed by requests for bytes 4 and 8", ranges)
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "active.bin")); err != nil || string(data) != "abcdefghijkl" {
+			t.Errorf("completed file = %q, error = %v", data, err)
+		}
+		if _, err := os.Stat(partialPath); !os.IsNotExist(err) {
+			t.Errorf("stat completed partial = %v, want file not found", err)
+		}
+	})
+}
+
+func TestCancelPausedRemovesCheckpointAndPartial(t *testing.T) {
+	dir := t.TempDir()
+	partial := filepath.Join(dir, ".download-test.part")
+	if err := os.WriteFile(partial, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(1, nil, dir, time.Second)
+	state := model.NewDownloadState(model.Download{
+		ID: "paused", Destination: "file", Status: model.StatusPaused,
+		Checkpoint: &model.ResumeCheckpoint{PartialPath: filepath.Base(partial), WrittenBytes: 4},
+	})
+	m.registry["paused"] = state
+	if err := m.Cancel("paused"); err != nil {
+		t.Fatal(err)
+	}
+	if job := state.Snapshot(); job.Status != model.StatusCanceled || job.Checkpoint != nil {
+		t.Errorf("unexpected canceled job: %+v", job)
+	}
+	if _, err := os.Stat(partial); !os.IsNotExist(err) {
+		t.Errorf("stat canceled partial = %v, want file not found", err)
+	}
+}
+
 func TestShutdownWaitsForActiveWorker(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {

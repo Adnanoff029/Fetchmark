@@ -1,16 +1,16 @@
 # Go Download Manager — Backend Development Roadmap
 
-This document is the development path for the Go backend. Milestones 0–2 are complete for the tested single-transfer workflow. The engine streams downloads to disk, handles cancellation and stalled reads, and reports progress through synchronized snapshots. Milestone 3 is in progress. The manager queues jobs and limits concurrent downloads, with per-job cancellation and worker shutdown still pending.
+This document is the development path for the Go backend. Milestones 0–4 are complete. The engine streams downloads to disk and reports synchronized progress. The manager schedules jobs in FIFO order, limits concurrent transfers, and supports cancellation, pause, resume, and graceful worker shutdown. Milestone 5 adds persistence and restart recovery.
 
 The goal is a reliable local download manager that a separate frontend can control. Build correctness and recovery first, then improve throughput and add advanced features.
 
 ## New-chat handoff
 
-**Current checkpoint.** Milestones 0–2 are complete. Milestone 3 has synchronized status transitions, a job registry, FIFO claiming, and a scheduler that starts the next queued transfer when a slot opens.
+**Current checkpoint.** `cmd/downloader` creates the manager with the configured HTTP client, download directory, transfer idle timeout, and `MaxActive` limit. On exit it shuts down the manager before closing the HTTP client's idle connections.
 
 **Working style:** the user is learning Go and generally wants to write the code themselves. Explain one manageable next step, review their changes, and help interpret errors. Implement changes directly when the user explicitly asks to do so.
 
-**Immediate next step.** Give each active transfer its own cancelable context. Keep its cancel function in the manager by job ID, and add cancellation for queued and active jobs. Test that canceling one active job lets the engine clean up its partial file and leaves other transfers running.
+**Immediate next step.** Define the versioned job record for Milestone 5. Start with job identity, source URL, destination, lifecycle state, and the existing resume checkpoint. Then define how startup reconciles that record with partial and final files.
 
 Important context to preserve:
 
@@ -18,22 +18,22 @@ Important context to preserve:
 - The transfer API is `download.Download(ctx, client, sourceURL, downloadDir, destination, idleTimeout) error`. The destination is relative to the download directory; parent directories must already exist.
 - `download.DownloadWithProgress` exposes byte counts and response size. `download.DownloadWithState` takes the source and destination from a `model.DownloadState`, updates it during the transfer, and optionally publishes `model.ProgressSnapshot` values.
 - The parent context is supplied by the caller. The engine creates a child with `context.WithCancelCause`, uses it for the request, and checks its cause after copying. An idle timeout cancels the child while leaving the parent active.
-- The engine currently removes partial files on failure or cancellation. Retaining/checkpointing them for pause and resume belongs to later milestones.
+- A paused job keeps an in-memory checkpoint with a relative partial path, bytes written, the remote size when known, the final response URL, and a validator when available. The checkpoint can represent a pause before any file exists.
 - `download.Error` exposes `Kind`, `Op`, and a wrapped cause. Use `errors.As` for categories/status details and `errors.Is` for cancellation, idle timeout, and filesystem sentinel errors.
-- The running executable exposes only `/healthz`. The scheduler is implemented in `internal/manager` and is exercised by package tests. Wiring it into `cmd/downloader` and exposing download controls are still pending.
+- The running executable exposes only `/healthz`. Package tests exercise job submission, pause, resume, cancellation, and shutdown through `internal/manager`. HTTP download controls are planned for Milestone 6.
 - Correctness tests are in `internal/download/*_test.go`. Allocation benchmarks include the local server; `cmd/memorycheck` instead uses isolated processes. Results and limitations are in [docs/memory-report.md](docs/memory-report.md).
-- The full `go test -race -count=1 ./...` suite passed after the percentage and ETA changes. After adding the scheduler, `go test -race -count=1 ./internal/manager ./internal/model` and `go vet ./...` passed.
+- The full `go test -race -count=1 ./...` suite covers the Milestone 4 workflow.
 
 Suggested opening message for the next chat:
 
-> Read Backend/README.md and inspect the current code. The FIFO scheduler is working in `internal/manager`. Guide me through per-job cancellation, one step at a time.
+> Read Backend/README.md and inspect the current code. Milestone 4 is complete. Guide me through Milestone 5 one step at a time, starting with the versioned job record.
 
 ## Current progress and next session
 
 - [x] Milestone 0: configuration, structured logging, health endpoint, and graceful shutdown.
 - [x] Milestone 1: stream a single HTTP/HTTPS download into a temporary file, close it, check its known length, and publish without overwriting an existing file.
 - [x] Validate source and redirect URLs; keep destinations inside the download directory with `os.Root`, including protection against symlink escapes.
-- [x] Create a shared HTTP client in `cmd/downloader/main.go` with configured connection, TLS handshake, and response-header timeouts. It is not yet connected to a manager or download API.
+- [x] Create a shared HTTP client in `cmd/downloader/main.go` with configured connection, TLS handshake, and response-header timeouts.
 - [x] Tests cover URL/path validation, symlink escapes, successful small and 64 MiB transfers, existing destinations, redirect policies, unknown lengths, HTTP errors, and truncated-response cleanup.
 - [x] Test cancellation during an active request and removal of partial files.
 - [x] Add a configurable transfer idle timeout and test stalled-transfer cleanup, the specific timeout error, and isolation from the parent context.
@@ -47,7 +47,10 @@ Suggested opening message for the next chat:
 - [x] Publish progress snapshots at most once per 250 ms during writes, with a final flush and a five-second rolling speed estimate. Include percentage and ETA when the data supports them.
 - [x] Add synchronized status transitions. Tests cover rejected transitions and concurrent claims.
 - [x] Add a job registry, FIFO queue, and active transfer limit. Workers release their slots after successful and failed transfers.
-- [ ] **Next.** Add per-job cancellation, then stop admission and drain workers on shutdown.
+- [x] Cancel queued and active jobs, verify partial-file cleanup, and keep unrelated transfers running.
+- [x] Stop admission and drain active workers on shutdown. Wire the manager into the executable and verify the full backend race suite.
+- [x] Milestone 4 — pause active jobs, resume them through the FIFO queue, validate partial responses, and restart safely from byte zero when needed.
+- [ ] **Next.** Define the versioned job record and startup reconciliation for Milestone 5.
 
 The transfer timeout is distinct from the server's keep-alive timeout. Each response body read has a timer; a blocked read cancels the download's child context with `ErrTransferIdleTimeout`. The parent context remains active. The timer runs while waiting on the network reader, not while writing the received bytes to disk.
 
@@ -56,12 +59,6 @@ The transfer timeout is distinct from the server's keep-alive timeout. Each resp
 `TestDownloadContinuesWithProgress` sends and flushes 20 chunks, 100 milliseconds apart. It verifies that a roughly two-second transfer succeeds with a one-second idle timeout, contains all expected bytes, leaves only the completed file, and keeps the parent context active. Its ten-second parent deadline bounds failures; the idle timeout applies to each body read rather than the overall transfer.
 
 The [memory measurement report](docs/memory-report.md) records three fresh workers per file size and sampling mode. At 64 MiB, median sampled peak heap occupancy was about 603 KiB under normal GC; the separate forced-GC run observed about 380 KiB sampled peak live heap. Retained heap under normal GC was approximately 308 KiB across all four sizes. These are process Go heap observations for the tested workload, not RSS measurements or guaranteed peak bounds.
-
-Resume work in this order:
-
-1. Add per-job contexts and cancellation. Cover cancellation of queued and active jobs, cleanup, and cancellation isolation.
-2. Add manager shutdown. Stop admitting jobs, cancel active transfers, and wait for cleanup and final status updates.
-3. Wire the manager into `cmd/downloader` with the configured client, `MaxActive`, download directory, and transfer idle timeout. Durable metadata and restart recovery are covered in Milestone 5.
 
 ## Run the backend (Milestone 0)
 
@@ -105,7 +102,7 @@ Example with custom settings:
 go run ./cmd/downloader -listen 127.0.0.1:9090 -download-dir ./downloads -max-active 5
 ```
 
-Only `/healthz` is available through the running server. The transfer function exists in `internal/download` and is exercised by tests; the executable does not yet start downloads. Queue enforcement, persistent metadata, and frontend control routes will be added in later milestones.
+Only `/healthz` is available through the running server. The executable initializes and shuts down the download manager. Package tests drive downloads through the manager, and Milestone 6 adds HTTP submission and control routes.
 
 ## 1. Scope and first release
 
@@ -197,7 +194,7 @@ Reserved basenames cannot be disguised with spaces before an extension, such as 
 
 Validation rejects invalid input instead of silently sanitizing, cleaning, or renaming it. The caller still supplies the filename; deriving it from the URL or `Content-Disposition` is not implemented. Filesystem-specific path-length limits and existing name collisions are handled by the filesystem operations. `os.Root` remains necessary because filename validation alone does not protect against symlinks.
 
-The engine streams through `io.Copy` into an exclusively created partial file and checks copy errors, close errors, and the expected length before publication. A hard link publishes the completed file without replacing an existing name; filesystems without hard-link support return an error. Deferred cleanup removes the partial filename on success or failure. Retaining partial files for resume is planned for Milestone 4.
+The engine streams through `io.Copy` into an exclusively created partial file and checks copy errors, close errors, and the expected length before publication. A hard link publishes the completed file without replacing an existing name; filesystems without hard-link support return an error. Deferred cleanup removes the temporary filename unless an explicit pause retains it with a checkpoint.
 
 Cancellation flows from the caller's context to a per-download child context. The HTTP request uses that child; the idle reader can cancel it with a specific cause while leaving the caller's context active. The engine reads `context.Cause(downloadCtx)` after copying and closing the partial file, so the timeout cause remains discoverable:
 
@@ -276,7 +273,7 @@ Treat URL paths and `Content-Disposition` filenames as untrusted suggestions. St
 
 - `model.Download` records the job ID, source, destination, status, byte counts, and timestamps. Its `TotalBytes` pointer distinguishes an unknown size (`nil`) from a known empty file (zero).
 - `model.Status.CanTransitionTo` validates lifecycle transitions. Tests cover every pair of defined statuses, plus empty and unknown values.
-- `model.DownloadState` synchronizes progress updates and snapshot reads. Each snapshot has its own copy of the total size.
+- `model.DownloadState` synchronizes progress updates and snapshot reads. Each snapshot has its own copy of the total size and resume checkpoint.
 - `download.DownloadWithProgress` reports response size and cumulative bytes written. `download.DownloadWithState` stores those updates and optionally publishes snapshots immediately before copying, at most once per 250 ms during copying, and once after the transfer ends. Use the returned error to determine the transfer outcome.
 - Published snapshots report speed over a five-second sample window. Percentage requires a known positive total. ETA also requires a positive available speed and a downloaded count no greater than the total.
 
@@ -287,11 +284,12 @@ queued -> downloading -> completed
                     -> pausing -> paused -> queued
                     -> retry_wait -> queued
                     -> failed
+pausing -> completed / failed (transfer finishes during pause)
 queued / downloading / pausing / paused / retry_wait / failed -> canceled
 failed -> queued (explicit retry)
 ```
 
-The manager currently applies the queued, downloading, completed, and failed transitions. Later work introduces cancellation, pause checkpoints, remote validators, and retry metadata.
+The manager applies transitions for queueing, starting, pausing, resuming, completing, failing, and canceling jobs. A pause that races with completion or failure can transition directly from `pausing` to the transfer's final status.
 
 Run these checks from `Backend/`:
 
@@ -302,32 +300,26 @@ go test -race -v -run '^(TestDownloadWithProgress|TestDownloadWithStatePublishes
 
 Tests verify concurrent snapshot reads, unknown and zero-size responses, allowed lifecycle transitions, notification timing, speed, percentage, and ETA.
 
-## 6. Milestone 3 — Queue and bounded concurrency (in progress)
+## 6. Milestone 3 — Queue and bounded concurrency (complete)
 
 - [x] `Manager.Enqueue` rejects duplicate IDs and adds jobs to the FIFO queue. `claimNext` transitions the oldest queued job to `downloading` and reserves a slot under the manager lock.
-- [x] The scheduler runs after an enqueue and after each worker finishes. Workers call `DownloadWithState` outside the manager lock, record `completed` or `failed`, and release their slots.
-- [ ] Use a context per active job. Remove a canceled queued job from the pending queue. Let the transfer engine clean up partial files for active jobs and retain the canceled record.
-- [ ] Stop admitting work on shutdown, cancel active workers, and wait for cleanup and final status updates. Save consistent metadata when persistence is added in Milestone 5.
+- [x] The scheduler runs after an enqueue and after each worker finishes. Workers call `DownloadWithState` outside the manager lock, record `completed`, `failed`, or `canceled`, and release their slots.
+- [x] Each active job has its own cancelable context. Canceling a waiting job removes it from the queue. Canceling an active job lets the engine clean up its partial file before the worker releases its slot. Both paths retain the canceled record in memory.
+- [x] `Shutdown` stops admitting and claiming jobs, cancels active workers, and waits for cleanup and final status updates. Pending jobs remain queued in memory. Saving them across restarts belongs to Milestone 5.
 
-The current limit applies to active files. Per-file connection limits and repeated resume requests belong to the later resume and parallel-download work. Keep network requests, disk operations, and event delivery outside the manager lock.
+The current limit applies to active files, including resumed downloads. Keep network requests, disk operations, and event delivery outside the manager lock.
 
 **Complete when:** adding more jobs than the active limit leaves excess jobs queued, canceling one does not affect others, and shutdown leaves no running workers.
 
-## 7. Milestone 4 — Safe pause and resume
+## 7. Milestone 4 — Safe pause and resume (complete)
 
-Pause should retain partial data. Resume must verify that the server is still serving the same representation.
+- `Manager.Pause(id)` signals an active worker. After closing the partial, the worker saves the checkpoint and paused status together, then releases its slot. A pause before any data is available can have an empty checkpoint. `Manager.Resume(id)` requeues the paused job at the end of the FIFO once its worker has released the slot.
+- The engine opens the retained partial through `os.Root` and checks its size before using a saved offset. It requests identity encoding and sends `Range: bytes=N-` and `If-Range` only to the URL that supplied the checkpoint. It prefers a strong ETag. With no ETag, it can use a valid `Last-Modified` when the response's `Date` is at least a minute later. The download works with GET alone. [HTTP validator rules](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.2.2)
+- A valid `206 Partial Content` must cover the remaining file at the saved offset. The engine checks the encoding, the range and total, any returned validator, and the actual body length. A second pause can preserve additional bytes and advance the offset.
+- A full `200 OK` uses a fresh temporary file and starts at byte zero. A `416 Range Not Satisfiable` or unusable `206` triggers one unconditional GET. Even a `416` reporting the local file's length uses that conservative restart policy. Missing validators and missing or inconsistent local partials also start from zero.
+- Publication keeps the no-overwrite guarantee. A successful replacement retires the previous partial. Canceling a paused job removes its retained partial and clears the checkpoint.
 
-1. Request identity content encoding and disable automatic decompression for resumable transfers so byte offsets match stored bytes.
-2. Record the remote size and validators from actual responses. A `HEAD` request can help, but servers may reject it or provide incomplete metadata; it must not be required for a successful download.
-3. When resuming from offset `N`, send `Range: bytes=N-` and `If-Range` with a strong ETag, or a usable Last-Modified validator. A weak ETag is unsuitable for `If-Range`.
-4. Append only after receiving `206 Partial Content` and validating `Content-Range`: the start must equal `N`, the range and total must be consistent, and the returned byte count must match the declared interval.
-5. If the server returns `200`, it ignored the range or the resource changed. Restart safely from byte zero; never append that body to existing data.
-6. Handle `416 Range Not Satisfiable` by reconciling local length, remote length, and validators. Do not mark the file complete from the status code alone.
-7. If identity cannot be established, choose the conservative policy: restart the download. Document this behavior in the frontend.
-
-Do not trust `Accept-Ranges` alone as proof of range support. Persist checkpoints only after the associated data is safely written, and reconcile checkpoint offsets against the actual partial file on recovery.
-
-**Complete when:** resume succeeds against a range-capable test server and safely restarts when the server ignores ranges, changes content, or returns malformed range headers.
+The tests cover a real range-capable HTTP server, byte-zero fallbacks, changed validators and redirect targets, repeat pauses, FIFO requeueing, and partial-file cleanup. Job records and checkpoints live in memory until Milestone 5 adds recovery across process restarts.
 
 ## 8. Milestone 5 — Persistence and restart recovery
 
@@ -420,7 +412,7 @@ go test -race ./...
 
 Tests live in `*_test.go` files and use functions such as `func TestDownloadCancellation(t *testing.T)`. `t.Fatal` fails and stops the current test. For an expected failure, assert that the returned error is present (`if err == nil { t.Fatal(...) }`). Directories created with `t.TempDir()` are automatically removed after each test; successful test downloads will not remain on disk afterward. The truncated-response test should leave no output even before that automatic cleanup.
 
-The transfer integration tests use temporary loopback listeners to exercise the real transfer function. Run them in an environment that permits local listeners. The manager tests use a controlled HTTP transport to verify FIFO scheduling and that successful and failed transfers both release their slots. Run the manager and model checks with `go test -race -count=1 ./internal/manager ./internal/model`.
+The transfer integration tests use temporary loopback listeners to exercise the real transfer function. Run them in an environment that permits local listeners. The manager tests use a controlled HTTP transport to verify FIFO scheduling, slot release, cancellation isolation, repeat pauses, partial-file cleanup, and shutdown waiting for workers. Run the manager and model checks with `go test -race -count=1 ./internal/manager ./internal/model`.
 
 Current transfer tests include:
 
@@ -434,6 +426,9 @@ Current transfer tests include:
 | `TestDownloadRejectsHTTPError` | An HTTP 404 response is not saved as a downloaded file |
 | `TestDownloadUnknownLength` | A response without a known length is saved with the expected contents |
 | `TestDownloadLargeFile` | A streamed 64 MiB response produces a file of the expected size |
+| `TestDownloadWithStateResumesPartial` | An HTTP server supplies the remaining bytes and the final snapshot reflects the full file |
+| `TestDownloadWithStateRestartsOnFullResponse` | A range request that receives a full response starts at byte zero |
+| `TestDownloadWithStateRetriesUnusableRange` | An unsatisfiable, malformed, or mismatched range triggers one unconditional GET |
 
 Additional tests cover URL validation, path validation, symlink escapes, existing destinations, small successful transfers, redirect validation, and custom/default redirect policies. Config tests cover the transfer timeout's default, override, independence from server idle timeout, and rejection of zero or negative values.
 

@@ -11,6 +11,9 @@ import (
 	"strings"
 )
 
+// ErrPauseRequested is the context cancellation cause for an explicit pause request.
+var ErrPauseRequested = errors.New("download pause requested")
+
 // ErrorKind identifies a failure category without requiring message parsing.
 type ErrorKind string
 

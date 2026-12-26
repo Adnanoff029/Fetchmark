@@ -14,7 +14,7 @@ func TestCanTransitionTo(t *testing.T) {
 		{from: StatusDownloading, allowed: []Status{
 			StatusCompleted, StatusPausing, StatusRetryWait, StatusFailed, StatusCanceled,
 		}},
-		{from: StatusPausing, allowed: []Status{StatusPaused, StatusCanceled}},
+		{from: StatusPausing, allowed: []Status{StatusPaused, StatusCanceled, StatusCompleted, StatusFailed}},
 		{from: StatusPaused, allowed: []Status{StatusQueued, StatusCanceled}},
 		{from: StatusRetryWait, allowed: []Status{StatusQueued, StatusCanceled}},
 		{from: StatusFailed, allowed: []Status{StatusQueued, StatusCanceled}},

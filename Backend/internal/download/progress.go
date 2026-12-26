@@ -25,7 +25,7 @@ func DownloadWithState(ctx context.Context, client *http.Client, downloadDir str
 		reporter = model.NewProgressReporter(state, publish)
 	}
 
-	err := DownloadWithProgress(ctx, client, job.SourceURL, downloadDir, job.Destination, idleTimeout, func(update Progress) {
+	err := downloadWithProgress(ctx, client, job.SourceURL, downloadDir, job.Destination, idleTimeout, func(update Progress) {
 		var totalBytes *int64
 		if update.TotalKnown {
 			totalBytes = &update.TotalBytes
@@ -34,7 +34,7 @@ func DownloadWithState(ctx context.Context, client *http.Client, downloadDir str
 		if reporter != nil {
 			reporter.MaybePublish(time.Now())
 		}
-	})
+	}, true, state.MarkPaused, job.Checkpoint)
 	if reporter != nil {
 		reporter.Flush(time.Now())
 	}

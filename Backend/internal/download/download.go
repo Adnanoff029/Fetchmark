@@ -13,21 +13,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
-// Download streams an HTTP(S) resource into destination, relative to downloadDir.
-// downloadDir and any destination subdirectories must already exist. Existing
-// files are never overwritten, and file operations cannot escape downloadDir.
-// idleTimeout must be positive and limits how long a response body read can block.
-func Download(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration) error {
-	return DownloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, nil)
-}
-
-// DownloadWithProgress downloads a file and calls onProgress, if set, with the
-// cumulative bytes written to the temporary file. It calls onProgress
-// synchronously after each write that accepts bytes. A progress update can
-// precede a transfer failure, so use the returned error to determine success.
-func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress)) error {
+func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress), requestIdentity bool, onPaused func(model.ResumeCheckpoint) error, checkpoint *model.ResumeCheckpoint) error {
 	if ctx == nil {
 		return failure(KindValidation, "validate context", errors.New("context is required"))
 	}
@@ -46,8 +36,20 @@ func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	if strings.TrimSpace(downloadDir) == "" {
 		return failure(KindValidation, "validate download directory", errors.New("download directory must not be empty"))
 	}
+	stopBeforePartial := func(ctx context.Context, op string, err error) error {
+		if onPaused != nil && errors.Is(context.Cause(ctx), ErrPauseRequested) {
+			saved := model.ResumeCheckpoint{}
+			if checkpoint != nil {
+				saved = *checkpoint
+			}
+			if pauseErr := onPaused(saved); pauseErr != nil {
+				return pauseErr
+			}
+		}
+		return interrupted(ctx, op, err)
+	}
 	if ctx.Err() != nil {
-		return interrupted(ctx, "start download", nil)
+		return stopBeforePartial(ctx, "start download", nil)
 	}
 	root, err := os.OpenRoot(downloadDir)
 	if err != nil {
@@ -69,6 +71,57 @@ func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		return failure(KindValidation, "create request", err)
 	}
 
+	var resumeFile *os.File
+	var resumeName string
+	var originalPartial os.FileInfo
+	if checkpoint != nil {
+		resumeName = checkpointPartialName(destination, checkpoint.PartialPath)
+		if resumeName != "" {
+			originalPartial, _ = parent.Lstat(resumeName)
+			if checkpoint.IfRange != "" && (!checkpoint.TotalKnown || checkpoint.WrittenBytes < checkpoint.TotalBytes) {
+				localCheckpoint := *checkpoint
+				localCheckpoint.PartialPath = resumeName
+				resumeFile, _ = openResumePartial(parent, localCheckpoint)
+			}
+		}
+	}
+	closeResumeFile := func() error {
+		if resumeFile == nil {
+			return nil
+		}
+		err := resumeFile.Close()
+		resumeFile = nil
+		return err
+	}
+	defer closeResumeFile()
+	discardPrevious := func() {
+		if originalPartial == nil || !originalPartial.Mode().IsRegular() {
+			return
+		}
+		current, err := parent.Lstat(resumeName)
+		closeErr := closeResumeFile()
+		if err == nil && closeErr == nil && os.SameFile(originalPartial, current) {
+			parent.Remove(resumeName)
+		}
+	}
+
+	effectiveURL := request.URL.String()
+	rangeURL := effectiveURL
+	if checkpoint != nil && checkpoint.ResponseURL != "" {
+		rangeURL = checkpoint.ResponseURL
+	}
+	rangeEnabled := false
+	setRequestEncodingAndRange := func(req *http.Request) {
+		if requestIdentity {
+			req.Header.Set("Accept-Encoding", "identity")
+		}
+		if resumeFile != nil {
+			req.Header.Del("Range")
+			req.Header.Del("If-Range")
+			rangeEnabled = req.URL.String() == rangeURL && setResumeHeaders(req, *checkpoint)
+		}
+	}
+
 	// Copy the client instead of changing a caller's shared redirect policy.
 	localClient := *client
 	localClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -77,29 +130,72 @@ func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		}
 		if client.CheckRedirect != nil {
 			err := client.CheckRedirect(req, via)
-			if err == nil || err == http.ErrUseLastResponse {
+			if err == http.ErrUseLastResponse {
 				return err
 			}
-			return failure(KindRedirect, "follow redirect", err)
-		}
-		if len(via) >= 10 {
+			if err != nil {
+				return failure(KindRedirect, "follow redirect", err)
+			}
+		} else if len(via) >= 10 {
 			return failure(KindRedirect, "follow redirect", errors.New("stopped after 10 redirects"))
+		}
+		effectiveURL = req.URL.String()
+		if resumeFile != nil {
+			setRequestEncodingAndRange(req)
 		}
 		return nil
 	}
-	response, err := localClient.Do(request)
-	if err != nil {
+
+	get := func(req *http.Request) (*http.Response, error) {
+		response, err := localClient.Do(req)
+		if err == nil {
+			return response, nil
+		}
 		if downloadCtx.Err() != nil {
-			return interrupted(downloadCtx, "request download", err)
+			return nil, stopBeforePartial(downloadCtx, "request download", err)
 		}
 		var classified *Error
 		if errors.As(err, &classified) {
-			return failure(classified.Kind, "request download", err)
+			return nil, failure(classified.Kind, "request download", err)
 		}
-		return networkFailure("request download", err)
+		return nil, networkFailure("request download", err)
 	}
-	defer response.Body.Close()
+	setRequestEncodingAndRange(request)
+	response, err := get(request)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if response != nil {
+			response.Body.Close()
+		}
+	}()
 
+	if rangeEnabled && (response.StatusCode == http.StatusPartialContent || response.StatusCode == http.StatusRequestedRangeNotSatisfiable) {
+		expected, validationErr := validateResumeResponse(response, *checkpoint)
+		if validationErr == nil {
+			retry, err := finishResume(downloadCtx, cancel, parent, resumeFile, closeResumeFile, resumeName,
+				destination, response, *checkpoint, expected, idleTimeout, onProgress, onPaused, effectiveURL)
+			if !retry {
+				return err
+			}
+		}
+		// A 416 or unusable 206 cannot establish a complete file. Try once
+		// without range headers, including on any redirects.
+		response.Body.Close()
+		response = nil
+		if err := closeResumeFile(); err != nil {
+			return failure(KindFilesystem, "close resume partial before restart", err)
+		}
+		freshRequest := request.Clone(downloadCtx)
+		freshRequest.Header.Del("Range")
+		freshRequest.Header.Del("If-Range")
+		effectiveURL = freshRequest.URL.String()
+		response, err = get(freshRequest)
+		if err != nil {
+			return err
+		}
+	}
 	if response.StatusCode != http.StatusOK {
 		return failure(KindHTTP, "check response", &HTTPStatusError{StatusCode: response.StatusCode})
 	}
@@ -109,7 +205,12 @@ func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	if err != nil {
 		return failure(KindFilesystem, "create partial file", err)
 	}
-	defer parent.Remove(tempName)
+	keepPartial := false
+	defer func() {
+		if !keepPartial {
+			parent.Remove(tempName)
+		}
+	}()
 
 	reader := &idleReader{
 		reader:  response.Body,
@@ -131,6 +232,20 @@ func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	}
 	written, copyErr := copyBody(writer, reader)
 	closeErr := tempFile.Close()
+	var transferErr *Error
+	writeFailed := errors.As(copyErr, &transferErr) && transferErr.Kind == KindFilesystem
+	if onPaused != nil && errors.Is(context.Cause(downloadCtx), ErrPauseRequested) && closeErr == nil && !writeFailed {
+		checkpoint := checkpointFromResponse(response)
+		checkpoint.ResponseURL = effectiveURL
+		checkpoint.PartialPath = filepath.Join(filepath.Dir(destination), tempName)
+		checkpoint.WrittenBytes = written
+		if err := onPaused(checkpoint); err != nil {
+			return err
+		}
+		keepPartial = true
+		discardPrevious()
+		return interrupted(downloadCtx, "download paused", copyErr)
+	}
 	if downloadCtx.Err() != nil {
 		copyErr = interrupted(downloadCtx, "download stopped", copyErr)
 	}
@@ -148,7 +263,24 @@ func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	if err := parent.Link(tempName, filepath.Base(destination)); err != nil {
 		return failure(KindFilesystem, "publish download", err)
 	}
+	discardPrevious()
 	return nil
+}
+
+// Download streams an HTTP(S) resource into destination, relative to downloadDir.
+// downloadDir and any destination subdirectories must already exist. Existing
+// files are never overwritten, and file operations cannot escape downloadDir.
+// idleTimeout must be positive and limits how long a response body read can block.
+func Download(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration) error {
+	return DownloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, nil)
+}
+
+// DownloadWithProgress downloads a file and calls onProgress, if set, with the
+// cumulative bytes written to the temporary file. It calls onProgress
+// synchronously after each write that accepts bytes. A progress update can
+// precede a transfer failure, so use the returned error to determine success.
+func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress)) error {
+	return downloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, onProgress, false, nil, nil)
 }
 
 func validateURL(source string) error {
@@ -180,4 +312,26 @@ func validateURL(source string) error {
 		}
 	}
 	return nil
+}
+
+func checkpointFromResponse(response *http.Response) model.ResumeCheckpoint {
+	checkpoint := model.ResumeCheckpoint{}
+	if response.ContentLength >= 0 {
+		checkpoint.TotalBytes = response.ContentLength
+		checkpoint.TotalKnown = true
+	}
+	if !hasIdentityEncoding(response) {
+		return checkpoint
+	}
+
+	checkpoint.IfRange = resumeValidator(response.Header)
+	return checkpoint
+}
+
+func hasIdentityEncoding(response *http.Response) bool {
+	if response.Uncompressed {
+		return false
+	}
+	encodings := response.Header.Values("Content-Encoding")
+	return len(encodings) == 0 || (len(encodings) == 1 && strings.EqualFold(encodings[0], "identity"))
 }

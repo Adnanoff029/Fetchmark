@@ -18,6 +18,41 @@ func TestDownloadStateRejectedTransitionLeavesRecordUnchanged(t *testing.T) {
 	}
 }
 
+func TestDownloadStateMarkPaused(t *testing.T) {
+	before := Download{Status: StatusPausing, UpdatedAt: time.Unix(1, 0)}
+	state := NewDownloadState(before)
+	if err := state.TransitionTo(StatusPaused); err == nil {
+		t.Fatal("expected transition to paused without a checkpoint to fail")
+	}
+	if after := state.Snapshot(); after != before {
+		t.Fatalf("snapshot after rejected transition = %+v, want %+v", after, before)
+	}
+
+	checkpoint := ResumeCheckpoint{PartialPath: ".download-test.part", WrittenBytes: 10}
+	if err := state.MarkPaused(checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := state.Snapshot()
+	if snapshot.Status != StatusPaused || snapshot.Checkpoint == nil || *snapshot.Checkpoint != checkpoint {
+		t.Fatalf("expected a paused snapshot with checkpoint %+v, got %+v (checkpoint: %+v)", checkpoint, snapshot, snapshot.Checkpoint)
+	}
+	if !snapshot.UpdatedAt.After(before.UpdatedAt) {
+		t.Errorf("UpdatedAt = %v, want a time after %v", snapshot.UpdatedAt, before.UpdatedAt)
+	}
+}
+
+func TestDownloadStateMarkPausedRejectsDownloading(t *testing.T) {
+	before := Download{Status: StatusDownloading, UpdatedAt: time.Unix(1, 0)}
+	state := NewDownloadState(before)
+	checkpoint := ResumeCheckpoint{PartialPath: ".download-test.part", WrittenBytes: 10}
+	if err := state.MarkPaused(checkpoint); err == nil {
+		t.Fatal("expected marking a downloading job paused to fail")
+	}
+	if after := state.Snapshot(); after != before {
+		t.Errorf("snapshot after rejected pause = %+v, want %+v", after, before)
+	}
+}
+
 func TestDownloadStateConcurrentClaims(t *testing.T) {
 	updatedAt := time.Unix(1, 0)
 	state := NewDownloadState(Download{Status: StatusQueued, UpdatedAt: updatedAt})
