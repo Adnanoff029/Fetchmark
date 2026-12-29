@@ -91,3 +91,16 @@ func (s *DownloadState) MarkPaused(checkpoint ResumeCheckpoint) error {
 	s.download.UpdatedAt = time.Now()
 	return nil
 }
+
+func (s *DownloadState) SetCheckpoint(checkpoint *ResumeCheckpoint) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if checkpoint == nil {
+		s.download.Checkpoint = nil
+		return
+	}
+
+	saved := *checkpoint
+	s.download.Checkpoint = &saved
+}

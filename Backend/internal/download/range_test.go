@@ -44,7 +44,13 @@ func TestAppendResumeBody(t *testing.T) {
 			if test.readErr != nil {
 				body = io.MultiReader(body, iotest.ErrReader(test.readErr))
 			}
-			_, err = appendResumeBody(t.Context(), file, body, int64(len(original)), expected, nil)
+			offset := int64(len(original))
+			rollbackCalls := 0
+			rollback := func() error {
+				rollbackCalls++
+				return file.Truncate(offset)
+			}
+			_, err = appendResumeBody(t.Context(), file, body, offset, expected, nil, nil, rollback)
 			if (err != nil) != test.wantErr {
 				t.Fatalf("appendResumeBody error = %v, want error: %t", err, test.wantErr)
 			}
@@ -53,8 +59,14 @@ func TestAppendResumeBody(t *testing.T) {
 			}
 
 			want := original
-			if !test.wantErr {
+			wantRollbacks := 0
+			if test.wantErr {
+				wantRollbacks = 1
+			} else {
 				want += test.body
+			}
+			if rollbackCalls != wantRollbacks {
+				t.Errorf("rollback called %d times, want %d", rollbackCalls, wantRollbacks)
 			}
 			data, err := os.ReadFile(file.Name())
 			if err != nil || string(data) != want {
@@ -87,7 +99,7 @@ func TestOpenResumePartial(t *testing.T) {
 	}{
 		{name: "matching partial", path: partial, offset: 4, wantFile: true},
 		{name: "partial is too short", path: partial, offset: 5},
-		{name: "partial is too long", path: partial, offset: 3},
+		{name: "partial has bytes beyond the checkpoint", path: partial, offset: 3, wantFile: true},
 		{name: "missing partial", path: "missing.part", offset: 4},
 		{name: "directory", path: "nested", offset: 4},
 		{name: "empty path", offset: 4},

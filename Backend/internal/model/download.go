@@ -11,6 +11,12 @@ type ResumeCheckpoint struct {
 	ResponseURL  string
 }
 
+// PendingPublication identifies a complete partial awaiting publication.
+type PendingPublication struct {
+	PartialPath string
+	Size        int64
+}
+
 type Download struct {
 	ID              string
 	SourceURL       string
@@ -35,6 +41,17 @@ const (
 	StatusFailed      Status = "failed"
 	StatusCanceled    Status = "canceled"
 )
+
+// Valid reports whether s is a recognized download status.
+func (s Status) Valid() bool {
+	switch s {
+	case StatusQueued, StatusDownloading, StatusPausing, StatusPaused,
+		StatusRetryWait, StatusCompleted, StatusFailed, StatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
 
 func (s Status) CanTransitionTo(next Status) bool {
 	switch s {

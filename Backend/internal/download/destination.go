@@ -9,10 +9,10 @@ import (
 	"unicode/utf8"
 )
 
-// validateDestination applies the same conservative filename policy on every OS.
+// ValidateDestination applies the same conservative filename policy on every OS.
 // It rejects invalid input instead of cleaning or renaming it. Filesystem access
 // still needs os.Root: lexical validation alone cannot prevent symlink escapes.
-func validateDestination(destination string) error {
+func ValidateDestination(destination string) error {
 	if !utf8.ValidString(destination) {
 		return errors.New("destination must be valid UTF-8")
 	}

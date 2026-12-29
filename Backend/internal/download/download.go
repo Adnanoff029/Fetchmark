@@ -14,23 +14,27 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Adnanoff029/Downloader/internal/fsstate"
 	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
-func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress), requestIdentity bool, onPaused func(model.ResumeCheckpoint) error, checkpoint *model.ResumeCheckpoint) error {
+func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress), requestIdentity bool, onPaused func(model.ResumeCheckpoint) error, checkpoint *model.ResumeCheckpoint, options *checkpointOptions) error {
 	if ctx == nil {
 		return failure(KindValidation, "validate context", errors.New("context is required"))
 	}
 	if idleTimeout <= 0 {
 		return failure(KindValidation, "validate idle timeout", errors.New("transfer idle timeout must be positive"))
 	}
+	if options != nil && (options.interval <= 0 || options.save == nil) {
+		return failure(KindValidation, "validate checkpoint options", errors.New("checkpointing requires a positive interval and a save callback"))
+	}
 	if client == nil {
 		return failure(KindValidation, "validate client", errors.New("HTTP client is required"))
 	}
-	if err := validateURL(sourceURL); err != nil {
+	if err := ValidateURL(sourceURL); err != nil {
 		return failure(KindValidation, "validate URL", err)
 	}
-	if err := validateDestination(destination); err != nil {
+	if err := ValidateDestination(destination); err != nil {
 		return failure(KindValidation, "validate destination", err)
 	}
 	if strings.TrimSpace(downloadDir) == "" {
@@ -125,7 +129,7 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	// Copy the client instead of changing a caller's shared redirect policy.
 	localClient := *client
 	localClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := validateURL(req.URL.String()); err != nil {
+		if err := ValidateURL(req.URL.String()); err != nil {
 			return failure(KindValidation, "invalid redirect", err)
 		}
 		if client.CheckRedirect != nil {
@@ -175,7 +179,7 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		expected, validationErr := validateResumeResponse(response, *checkpoint)
 		if validationErr == nil {
 			retry, err := finishResume(downloadCtx, cancel, parent, resumeFile, closeResumeFile, resumeName,
-				destination, response, *checkpoint, expected, idleTimeout, onProgress, onPaused, effectiveURL)
+				destination, response, *checkpoint, expected, idleTimeout, onProgress, onPaused, effectiveURL, options)
 			if !retry {
 				return err
 			}
@@ -200,7 +204,7 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		return failure(KindHTTP, "check response", &HTTPStatusError{StatusCode: response.StatusCode})
 	}
 
-	tempName := ".download-" + rand.Text() + ".part"
+	tempName := partialFilenamePrefix + rand.Text() + partialFilenameSuffix
 	tempFile, err := parent.OpenFile(tempName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return failure(KindFilesystem, "create partial file", err)
@@ -218,9 +222,19 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		cancel:  cancel,
 	}
 
-	var writer io.Writer = tempFile
+	partialPath := filepath.Join(filepath.Dir(destination), tempName)
+	var afterWrite func(int64) error
+	if options != nil {
+		template := checkpointFromResponse(response)
+		if template.IfRange != "" {
+			template.PartialPath = partialPath
+			template.ResponseURL = effectiveURL
+			afterWrite = newCheckpointHook(parent, tempFile, template, *options)
+		}
+	}
+	var report func(int64)
 	if onProgress != nil {
-		report := func(written int64) {
+		report = func(written int64) {
 			onProgress(Progress{
 				DownloadedBytes: written,
 				TotalBytes:      response.ContentLength,
@@ -228,42 +242,61 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 			})
 		}
 		report(0)
-		writer = &progressWriter{writer: tempFile, onProgress: report}
+	}
+	var writer io.Writer = tempFile
+	if report != nil || afterWrite != nil {
+		writer = &progressWriter{writer: tempFile, onProgress: report, afterWrite: afterWrite}
 	}
 	written, copyErr := copyBody(writer, reader)
-	closeErr := tempFile.Close()
 	var transferErr *Error
 	writeFailed := errors.As(copyErr, &transferErr) && transferErr.Kind == KindFilesystem
-	if onPaused != nil && errors.Is(context.Cause(downloadCtx), ErrPauseRequested) && closeErr == nil && !writeFailed {
+	if onPaused != nil && errors.Is(context.Cause(downloadCtx), ErrPauseRequested) && !writeFailed {
+		if err := syncAndClosePausedPartial(parent, tempFile, tempFile.Close); err != nil {
+			return errors.Join(err, copyErr)
+		}
 		checkpoint := checkpointFromResponse(response)
 		checkpoint.ResponseURL = effectiveURL
-		checkpoint.PartialPath = filepath.Join(filepath.Dir(destination), tempName)
+		checkpoint.PartialPath = partialPath
 		checkpoint.WrittenBytes = written
 		if err := onPaused(checkpoint); err != nil {
 			return err
 		}
 		keepPartial = true
-		discardPrevious()
+		if options == nil || options.stagePublication == nil {
+			discardPrevious()
+		}
 		return interrupted(downloadCtx, "download paused", copyErr)
 	}
 	if downloadCtx.Err() != nil {
 		copyErr = interrupted(downloadCtx, "download stopped", copyErr)
 	}
-	if closeErr != nil {
-		copyErr = errors.Join(copyErr, failure(KindFilesystem, "close partial file", closeErr))
+	if copyErr == nil && response.ContentLength >= 0 && written != response.ContentLength {
+		copyErr = failure(KindProtocol, "verify download size", &SizeMismatchError{Expected: response.ContentLength, Received: written})
 	}
 	if copyErr != nil {
+		if closeErr := tempFile.Close(); closeErr != nil {
+			copyErr = errors.Join(copyErr, failure(KindFilesystem, "close partial file", closeErr))
+		}
 		return copyErr
 	}
 
-	if response.ContentLength >= 0 && written != response.ContentLength {
-		return failure(KindProtocol, "verify download size", &SizeMismatchError{Expected: response.ContentLength, Received: written})
-	}
-
-	if err := parent.Link(tempName, filepath.Base(destination)); err != nil {
-		return failure(KindFilesystem, "publish download", err)
+	keepPartial, err = publishPartial(parent, tempFile, tempFile.Close, tempName, destination, written, options)
+	if err != nil {
+		return err
 	}
 	discardPrevious()
+	return nil
+}
+
+func syncAndClosePausedPartial(parent *os.Root, file *os.File, closeFile func() error) error {
+	syncErr := fsstate.SyncFile(file)
+	if syncErr == nil {
+		syncErr = fsstate.SyncRoot(parent)
+	}
+	closeErr := closeFile()
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return failure(KindFilesystem, "sync and close paused partial", err)
+	}
 	return nil
 }
 
@@ -280,10 +313,11 @@ func Download(ctx context.Context, client *http.Client, sourceURL, downloadDir, 
 // synchronously after each write that accepts bytes. A progress update can
 // precede a transfer failure, so use the returned error to determine success.
 func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress)) error {
-	return downloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, onProgress, false, nil, nil)
+	return downloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, onProgress, false, nil, nil, nil)
 }
 
-func validateURL(source string) error {
+// ValidateURL checks the syntax of an HTTP or HTTPS download URL.
+func ValidateURL(source string) error {
 	parsed, err := url.Parse(source)
 	// Do not include the original URL in validation errors: it may contain secrets.
 	if err != nil {

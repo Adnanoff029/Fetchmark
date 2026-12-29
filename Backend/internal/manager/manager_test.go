@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -13,6 +14,50 @@ import (
 
 	"github.com/Adnanoff029/Downloader/internal/model"
 )
+
+func TestDeleteRejectsProtectedRecords(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	if err := m.Delete("missing"); !errors.Is(err, ErrDownloadNotFound) {
+		t.Fatalf("delete missing download: got %v, want ErrDownloadNotFound", err)
+	}
+	m.registry["queued"] = model.NewDownloadState(model.Download{ID: "queued", Status: model.StatusQueued})
+	m.queue = []string{"queued"}
+	m.registry["paused"] = model.NewDownloadState(model.Download{ID: "paused", Status: model.StatusPaused})
+	m.registry["failed"] = model.NewDownloadState(model.Download{ID: "failed", Status: model.StatusFailed})
+	m.publications["failed"] = model.PendingPublication{PartialPath: ".download-test.part", Size: 4}
+	for _, id := range []string{"queued", "paused", "failed"} {
+		if err := m.Delete(id); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("delete %q: got %v, want ErrInvalidState", id, err)
+		}
+		if _, found := m.Get(id); !found {
+			t.Errorf("delete removed protected job %q", id)
+		}
+	}
+	if !slices.Equal(m.queue, []string{"queued"}) || m.publications["failed"].Size != 4 {
+		t.Fatal("rejected deletion changed the queue or pending publication")
+	}
+}
+
+func TestListOrdersByCreationTimeThenID(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	created := time.Now()
+	for _, job := range []model.Download{
+		{ID: "a", CreatedAt: created},
+		{ID: "c", CreatedAt: created.Add(time.Second)},
+		{ID: "b", CreatedAt: created.Add(time.Second)},
+	} {
+		m.registry[job.ID] = model.NewDownloadState(job)
+	}
+
+	var ids []string
+	for _, job := range m.List() {
+		ids = append(ids, job.ID)
+	}
+	want := []string{"b", "c", "a"}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("List IDs = %v, want %v", ids, want)
+	}
+}
 
 func TestEnqueueRegistersJobsInFIFOOrder(t *testing.T) {
 	m := NewManager(1, nil, "", 0)
@@ -124,6 +169,20 @@ type readFunc func([]byte) (int, error)
 
 func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 
+func TestCancelRejectsMissingAndCompletedDownloads(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	if err := m.Cancel("missing"); !errors.Is(err, ErrDownloadNotFound) {
+		t.Fatalf("cancel missing download: got %v, want ErrDownloadNotFound", err)
+	}
+	m.registry["done"] = model.NewDownloadState(model.Download{ID: "done", Status: model.StatusCompleted})
+	if err := m.Cancel("done"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("cancel completed download: got %v, want ErrInvalidState", err)
+	}
+	if job, _ := m.Get("done"); job.Status != model.StatusCompleted {
+		t.Fatalf("completed job changed to %q", job.Status)
+	}
+}
+
 func TestCancelCleansPartialAndLeavesOtherJobsRunning(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
@@ -156,6 +215,8 @@ func TestCancelCleansPartialAndLeavesOtherJobsRunning(t *testing.T) {
 		})}
 
 		m := NewManager(2, client, dir, time.Second)
+		events, unsubscribe := m.Subscribe()
+		defer unsubscribe()
 		for _, id := range []string{"active", "unrelated", "queued", "next"} {
 			if err := m.Enqueue(id, "https://example.com/"+id, id+".bin"); err != nil {
 				t.Fatalf("enqueue %q: %v", id, err)
@@ -165,12 +226,22 @@ func TestCancelCleansPartialAndLeavesOtherJobsRunning(t *testing.T) {
 		if job := m.registry["active"].Snapshot(); job.DownloadedBytes != 4 || job.Status != model.StatusDownloading {
 			t.Fatalf("expected active job with a partial file, got %+v", job)
 		}
-		for _, id := range []string{"queued", "active"} {
+		for _, id := range []string{"queued", "queued", "active"} {
 			if err := m.Cancel(id); err != nil {
 				t.Fatalf("cancel %q: %v", id, err)
 			}
 		}
 		synctest.Wait()
+		canceled := make(map[string]int)
+		for len(events) > 0 {
+			event := <-events
+			if event.Kind == EventStatus && event.Status == model.StatusCanceled {
+				canceled[event.DownloadID]++
+			}
+		}
+		if len(canceled) != 2 || canceled["queued"] != 1 || canceled["active"] != 1 {
+			t.Fatalf("canceled events = %v, want one each for queued and active", canceled)
+		}
 		for id, want := range map[string]model.Status{
 			"active": model.StatusCanceled, "unrelated": model.StatusDownloading,
 			"queued": model.StatusCanceled, "next": model.StatusCompleted,
@@ -189,6 +260,19 @@ func TestCancelCleansPartialAndLeavesOtherJobsRunning(t *testing.T) {
 	})
 	if data, err := os.ReadFile(filepath.Join(dir, "unrelated.bin")); err != nil || string(data) != "data" {
 		t.Errorf("unrelated transfer output = %q, error = %v", data, err)
+	}
+}
+
+func TestPauseRejectsMissingAndQueuedDownloads(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	if err := m.Pause("missing"); !errors.Is(err, ErrDownloadNotFound) {
+		t.Fatalf("pause missing download: got %v, want ErrDownloadNotFound", err)
+	}
+	if err := m.enqueue("waiting", "https://example.com/file", "file.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Pause("waiting"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("pause queued download: got %v, want ErrInvalidState", err)
 	}
 }
 
@@ -216,6 +300,8 @@ func TestPauseRetainsPartialAndStartsNextJob(t *testing.T) {
 		})}
 		m := NewManager(1, client, dir, time.Second)
 		defer m.Shutdown()
+		events, unsubscribe := m.Subscribe()
+		defer unsubscribe()
 		for _, id := range []string{"active", "next"} {
 			if err := m.Enqueue(id, "https://example.com/"+id, id+".bin"); err != nil {
 				t.Fatalf("enqueue %q: %v", id, err)
@@ -252,7 +338,115 @@ func TestPauseRetainsPartialAndStartsNextJob(t *testing.T) {
 		if got := m.registry["next"].Snapshot().Status; got != model.StatusCompleted {
 			t.Errorf("next job status = %q after pause, want completed", got)
 		}
+		checkTransferEvents(t, events,
+			transferExpectation{"active", model.StatusPaused, int64(len(chunk))},
+			transferExpectation{"next", model.StatusCompleted, int64(len(chunk))},
+		)
 	})
+}
+
+func TestRetryStartsFreshTransferAfterFailure(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			if r.Header.Get("Range") != "" {
+				t.Errorf("attempt %d sent a range request", attempts)
+			}
+			body := "complete"
+			if attempts == 1 {
+				body = "part"
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK, ContentLength: 8, Body: io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})}
+		m := NewManager(1, client, dir, time.Second)
+		defer m.Shutdown()
+		if err := m.Enqueue("job", "https://example.com/file", "file.bin"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if job, _ := m.Get("job"); job.Status != model.StatusFailed {
+			t.Fatalf("first attempt = %+v, want failed", job)
+		}
+		if err := m.Retry("job"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if job, _ := m.Get("job"); job.Status != model.StatusCompleted || attempts != 2 {
+			t.Fatalf("retry = %+v after %d attempts, want completed after two attempts", job, attempts)
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "file.bin")); err != nil || string(data) != "complete" {
+			t.Fatalf("retried file = %q, error = %v", data, err)
+		}
+	})
+}
+
+func TestRetryQueuesFailedDownloadOnce(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	if err := m.enqueue("waiting", "https://example.com/file", "file.bin"); err != nil {
+		t.Fatal(err)
+	}
+	total := int64(100)
+	m.registry["failed"] = model.NewDownloadState(model.Download{
+		ID: "failed", Status: model.StatusFailed, DownloadedBytes: 40, TotalBytes: &total,
+	})
+	if err := m.Resume("failed"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("resume failed job: got %v, want ErrInvalidState", err)
+	}
+	// Inspect the FIFO before scheduling can claim its first job.
+	if err := m.requeue("failed", model.StatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Retry("failed"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("repeated retry: got %v, want ErrInvalidState", err)
+	}
+	if !slices.Equal(m.queue, []string{"waiting", "failed"}) {
+		t.Fatalf("queue = %v, want [waiting failed]", m.queue)
+	}
+	job, _ := m.Get("failed")
+	if job.Status != model.StatusQueued || job.DownloadedBytes != 0 || job.TotalBytes != nil {
+		t.Fatalf("unexpected retry state: %+v", job)
+	}
+}
+
+func TestRetryRejectsPendingPublication(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	m.registry["failed"] = model.NewDownloadState(model.Download{ID: "failed", Status: model.StatusFailed})
+	m.publications["failed"] = model.PendingPublication{PartialPath: ".download-test.part", Size: 4}
+	if err := m.Retry("failed"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("retry with pending publication: got %v, want ErrInvalidState", err)
+	}
+	job, _ := m.Get("failed")
+	if job.Status != model.StatusFailed || len(m.queue) != 0 || m.publications["failed"].Size != 4 {
+		t.Fatalf("retry changed the failed job or its pending publication: %+v", job)
+	}
+}
+
+func TestResumeRejectsMissingAndQueuedDownloads(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	if err := m.Resume("missing"); !errors.Is(err, ErrDownloadNotFound) {
+		t.Fatalf("resume missing download: got %v, want ErrDownloadNotFound", err)
+	}
+	if err := m.enqueue("waiting", "https://example.com/file", "file.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Resume("waiting"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("resume queued download: got %v, want ErrInvalidState", err)
+	}
+	if !slices.Equal(m.queue, []string{"waiting"}) {
+		t.Fatalf("queue after rejected resume = %v, want [waiting]", m.queue)
+	}
+}
+
+func TestResumeRejectsClosedManager(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	m.Shutdown()
+	if err := m.Resume("missing"); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("resume after shutdown: got %v, want ErrManagerClosed", err)
+	}
 }
 
 func TestResumeQueuesAndCanPauseAgain(t *testing.T) {
@@ -323,10 +517,19 @@ func TestResumeQueuesAndCanPauseAgain(t *testing.T) {
 		if got := m.registry["active"].Snapshot().Status; got != model.StatusQueued {
 			t.Fatalf("resumed job status with occupied slot = %q, want queued", got)
 		}
+		if err := m.Resume("active"); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("repeated resume: got %v, want ErrInvalidState", err)
+		}
+		if !slices.Equal(m.queue, []string{"active"}) {
+			t.Fatalf("queue after repeated resume = %v, want [active]", m.queue)
+		}
 		release <- struct{}{}
 		synctest.Wait()
 		if job := m.registry["active"].Snapshot(); job.Status != model.StatusDownloading || job.DownloadedBytes != 8 {
 			t.Fatalf("expected resumed job at byte 8, got %+v", job)
+		}
+		if err := m.Resume("active"); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("resume with active worker: got %v, want ErrInvalidState", err)
 		}
 		if err := m.Pause("active"); err != nil {
 			t.Fatal(err)

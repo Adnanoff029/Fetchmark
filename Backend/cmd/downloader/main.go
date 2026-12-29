@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
-	"time"
 
+	"github.com/Adnanoff029/Downloader/internal/api"
 	"github.com/Adnanoff029/Downloader/internal/config"
 	"github.com/Adnanoff029/Downloader/internal/manager"
+	"github.com/Adnanoff029/Downloader/internal/store"
 )
 
 func main() {
@@ -44,7 +46,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{
 		Timeout:   cfg.ConnectTimeout,
-		KeepAlive: 30 * time.Second,
+		KeepAlive: cfg.TCPKeepAlive,
 	}).DialContext
 	transport.TLSHandshakeTimeout = cfg.TLSHandshakeTimeout
 	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
@@ -52,7 +54,10 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	client := &http.Client{Transport: transport}
 	defer client.CloseIdleConnections()
 
-	downloads := manager.NewManager(cfg.MaxActive, client, cfg.DownloadDir, cfg.TransferIdleTimeout)
+	downloads, err := loadDownloadManager(cfg, client)
+	if err != nil {
+		return err
+	}
 	defer downloads.Shutdown()
 
 	listener, err := net.Listen("tcp", cfg.ListenAddress)
@@ -61,32 +66,43 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}
 	defer listener.Close()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
-	})
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := downloads.StartQueued(); err != nil {
+		return fmt.Errorf("start restored downloads: %w", err)
+	}
+
 	server := &http.Server{
-		Handler:           mux,
+		Handler:           api.NewHandler(downloads, os.Getenv("DOWNLOADER_API_TOKEN"), cfg.FrontendOrigin),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
-		MaxHeaderBytes:    16 << 10,
+		MaxHeaderBytes:    cfg.MaxHeaderBytes,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
+	server.RegisterOnShutdown(downloads.CloseSubscriptions)
 	logger.Info("backend starting",
 		"listen", listener.Addr().String(),
 		"download_dir", cfg.DownloadDir,
 		"metadata_dir", cfg.MetadataDir,
 		"max_active", cfg.MaxActive,
 		"connect_timeout", cfg.ConnectTimeout.String(),
+		"tcp_keep_alive", cfg.TCPKeepAlive.String(),
 		"tls_handshake_timeout", cfg.TLSHandshakeTimeout.String(),
 		"response_header_timeout", cfg.ResponseHeaderTimeout.String(),
 		"transfer_idle_timeout", cfg.TransferIdleTimeout.String(),
+		"checkpoint_interval", cfg.CheckpointInterval.String(),
 		"read_header_timeout", cfg.ReadHeaderTimeout.String(),
+		"max_header_bytes", cfg.MaxHeaderBytes,
 		"idle_timeout", cfg.IdleTimeout.String(),
 		"shutdown_timeout", cfg.ShutdownTimeout.String(),
 	)
 	return serve(ctx, server, listener, cfg, logger)
+}
+
+func loadDownloadManager(cfg config.Config, client *http.Client) (*manager.Manager, error) {
+	path := filepath.Join(cfg.MetadataDir, store.SnapshotFilename)
+	return manager.OpenPersistentManager(path, cfg.MaxActive, client, cfg.DownloadDir, cfg.TransferIdleTimeout, cfg.CheckpointInterval)
 }
 
 func serve(ctx context.Context, server *http.Server, listener net.Listener, cfg config.Config, logger *slog.Logger) error {

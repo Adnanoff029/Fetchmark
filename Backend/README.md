@@ -1,16 +1,16 @@
 # Go Download Manager — Backend Development Roadmap
 
-This document is the development path for the Go backend. Milestones 0–4 are complete. The engine streams downloads to disk and reports synchronized progress. The manager schedules jobs in FIFO order, limits concurrent transfers, and supports cancellation, pause, resume, and graceful worker shutdown. Milestone 5 adds persistence and restart recovery.
+Milestones 0–6 are complete. The engine streams downloads to disk and reports synchronized progress. The manager schedules jobs in FIFO order, limits concurrent transfers, supports cancellation and pause/resume, and persists jobs for restart recovery. Clients can control downloads, remove finished records, and stream progress and lifecycle events through the authenticated loopback API.
 
 The goal is a reliable local download manager that a separate frontend can control. Build correctness and recovery first, then improve throughput and add advanced features.
 
 ## New-chat handoff
 
-**Current checkpoint.** `cmd/downloader` creates the manager with the configured HTTP client, download directory, transfer idle timeout, and `MaxActive` limit. On exit it shuts down the manager before closing the HTTP client's idle connections.
+**Current checkpoint.** Authenticated submission, lookup, and the SSE stream are verified against the running backend. API tests cover download listing with status filtering and pagination, plus pause, resume, cancel, retry, and record deletion. `cmd/downloader` holds exclusive ownership of its data directories through startup recovery, scheduling, and worker shutdown. The persistent manager loads and saves `jobs.json` in the configured metadata directory.
 
 **Working style:** the user is learning Go and generally wants to write the code themselves. Explain one manageable next step, review their changes, and help interpret errors. Implement changes directly when the user explicitly asks to do so.
 
-**Immediate next step.** Define the versioned job record for Milestone 5. Start with job identity, source URL, destination, lifecycle state, and the existing resume checkpoint. Then define how startup reconciles that record with partial and final files.
+**Immediate next step.** Start Milestone 7 by defining which transfer errors and HTTP responses qualify for automatic retry.
 
 Important context to preserve:
 
@@ -18,15 +18,16 @@ Important context to preserve:
 - The transfer API is `download.Download(ctx, client, sourceURL, downloadDir, destination, idleTimeout) error`. The destination is relative to the download directory; parent directories must already exist.
 - `download.DownloadWithProgress` exposes byte counts and response size. `download.DownloadWithState` takes the source and destination from a `model.DownloadState`, updates it during the transfer, and optionally publishes `model.ProgressSnapshot` values.
 - The parent context is supplied by the caller. The engine creates a child with `context.WithCancelCause`, uses it for the request, and checks its cause after copying. An idle timeout cancels the child while leaving the parent active.
-- A paused job keeps an in-memory checkpoint with a relative partial path, bytes written, the remote size when known, the final response URL, and a validator when available. The checkpoint can represent a pause before any file exists.
+- A paused job keeps a checkpoint with a relative partial path, bytes written, the remote size when known, the final response URL, and a validator when available. The checkpoint can represent a pause before any file exists.
 - `download.Error` exposes `Kind`, `Op`, and a wrapped cause. Use `errors.As` for categories/status details and `errors.Is` for cancellation, idle timeout, and filesystem sentinel errors.
-- The running executable exposes only `/healthz`. Package tests exercise job submission, pause, resume, cancellation, and shutdown through `internal/manager`. HTTP download controls are planned for Milestone 6.
+- Route registration lives in `internal/api/routes.go`. Endpoint implementations are in `internal/api/handlers/`. The API uses the manager for enqueueing and snapshots and shares the transfer engine's URL and destination validators.
+- `internal/manager/events.go` delivers progress and lifecycle events to subscribers. `internal/api/handlers/get_events.go` converts them to public SSE messages. The stream omits source URLs and checkpoint details.
 - Correctness tests are in `internal/download/*_test.go`. Allocation benchmarks include the local server; `cmd/memorycheck` instead uses isolated processes. Results and limitations are in [docs/memory-report.md](docs/memory-report.md).
-- The full `go test -race -count=1 ./...` suite covers the Milestone 4 workflow.
+- The full `go test -race -count=1 ./...` suite covers the transfer workflow, lifecycle persistence, and recovery after a worker process is forcibly stopped.
 
 Suggested opening message for the next chat:
 
-> Read Backend/README.md and inspect the current code. Milestone 4 is complete. Guide me through Milestone 5 one step at a time, starting with the versioned job record.
+> Read Backend/README.md and inspect the current code. Authenticated job control and SSE are wired. Guide me through classifying retryable failures for automatic retries.
 
 ## Current progress and next session
 
@@ -50,7 +51,24 @@ Suggested opening message for the next chat:
 - [x] Cancel queued and active jobs, verify partial-file cleanup, and keep unrelated transfers running.
 - [x] Stop admission and drain active workers on shutdown. Wire the manager into the executable and verify the full backend race suite.
 - [x] Milestone 4 — pause active jobs, resume them through the FIFO queue, validate partial responses, and restart safely from byte zero when needed.
-- [ ] **Next.** Define the versioned job record and startup reconciliation for Milestone 5.
+- [x] Load and save version 1 job snapshots, validate job records and FIFO order, restore paused and interrupted jobs, and save lifecycle changes.
+- [x] Save periodic checkpoints for full and ranged responses. Restore the original saved offset before truncating a rejected range.
+- [x] Recover partials with extra bytes by trimming to the saved offset after validating the range response and checking the final destination.
+- [x] Pause active downloads during persistent-manager shutdown and save their synced checkpoints.
+- [x] Start restored queued jobs automatically in FIFO order once the HTTP listener binds.
+- [x] Recover interrupted publication using a saved partial path and verified size. Save completion before removing the partial name.
+- [x] Lock overlapping data directories, report and preserve orphan candidates, and verify checkpoint and publication recovery after forced process exit.
+- [x] Milestone 5 — persistence and restart recovery.
+- [x] Register the API routes in one place and expose authenticated download lookup.
+- [x] Validate and enqueue downloads through the authenticated JSON API.
+- [x] Add download listing with filtering and pagination.
+- [x] Expose the manager's pause operation through the API.
+- [x] Expose the manager's resume operation through the API.
+- [x] Expose the manager's cancel operation through the API.
+- [x] Add a manager operation and API endpoint to retry a failed job.
+- [x] Add a manager operation and API endpoint to remove an inactive job record.
+- [x] Stream progress and lifecycle events through the authenticated SSE endpoint.
+- [ ] **Next.** Classify retryable failures for automatic retries.
 
 The transfer timeout is distinct from the server's keep-alive timeout. Each response body read has a timer; a blocked read cancels the download's child context with `ErrTransferIdleTimeout`. The parent context remains active. The timer runs while waiting on the network reader, not while writing the received bytes to disk.
 
@@ -60,7 +78,7 @@ The transfer timeout is distinct from the server's keep-alive timeout. Each resp
 
 The [memory measurement report](docs/memory-report.md) records three fresh workers per file size and sampling mode. At 64 MiB, median sampled peak heap occupancy was about 603 KiB under normal GC; the separate forced-GC run observed about 380 KiB sampled peak live heap. Retained heap under normal GC was approximately 308 KiB across all four sizes. These are process Go heap observations for the tested workload, not RSS measurements or guaranteed peak bounds.
 
-## Run the backend (Milestone 0)
+## Run the backend
 
 Use Go 1.27.1 or later, as declared in `go.mod`. The module is already initialized as `github.com/Adnanoff029/Downloader`; do not run `go mod init` again.
 
@@ -83,18 +101,22 @@ Configuration uses command-line flags; run `go run ./cmd/downloader -help` for a
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `-listen` | `127.0.0.1:8080` | Loopback IP and port; `[::1]:8080` also works |
+| `-frontend-origin` | Empty | Exact allowed browser origin, including scheme and port if present |
 | `-download-dir` | `./downloads` | Download output directory |
 | `-metadata-dir` | `./.downloader` | Backend metadata directory |
-| `-max-active` | `3` | Active-download limit for the future manager |
+| `-max-active` | `3` | Maximum number of active downloads |
 | `-connect-timeout` | `10s` | Outbound connection timeout |
+| `-tcp-keep-alive` | `30s` | Outbound TCP keep-alive interval |
 | `-tls-handshake-timeout` | `10s` | Outbound TLS timeout |
 | `-response-header-timeout` | `30s` | Outbound response-header timeout |
 | `-transfer-idle-timeout` | `30s` | Maximum blocking time for each download body read |
+| `-checkpoint-interval` | `5s` | Minimum interval between active download checkpoint attempts |
 | `-read-header-timeout` | `5s` | Incoming HTTP header timeout |
+| `-max-header-bytes` | `16384` | Incoming HTTP request header limit in bytes |
 | `-idle-timeout` | `1m` | Incoming keep-alive idle timeout |
-| `-shutdown-timeout` | `10s` | Maximum time to drain active requests |
+| `-shutdown-timeout` | `10s` | Maximum time to drain active HTTP requests |
 
-Relative paths resolve from the process working directory. Startup creates missing data directories with private permissions and checks writability; it preserves permissions on existing directories. The two directories must be different. All timeouts and the active-download limit must be positive. Public listen addresses and hostnames are rejected; use an explicit loopback IP. Port `0` chooses an available port, reported in the startup log.
+Relative paths resolve from the process working directory. Startup creates missing data directories with private permissions and checks writability; it preserves permissions on existing directories. The two directories must be different. Timeouts, intervals, and limits must be positive. Public listen addresses and hostnames are rejected; use an explicit loopback IP. Port `0` chooses an available port, reported in the startup log.
 
 Example with custom settings:
 
@@ -102,7 +124,183 @@ Example with custom settings:
 go run ./cmd/downloader -listen 127.0.0.1:9090 -download-dir ./downloads -max-active 5
 ```
 
-Only `/healthz` is available through the running server. The executable initializes and shuts down the download manager. Package tests drive downloads through the manager, and Milestone 6 adds HTTP submission and control routes.
+### Download submission, lookup, listing, and job control
+
+Give the backend and its client the same fresh session token. The backend reads it from `DOWNLOADER_API_TOKEN`, and the client sends it in the `Authorization: Bearer` header. `/healthz` is public. For a browser client, set `-frontend-origin` to the exact origin the browser sends, including its scheme and port if present.
+
+```sh
+export DOWNLOADER_API_TOKEN="$(openssl rand -hex 32)"
+go run ./cmd/downloader -frontend-origin http://localhost:5173
+```
+
+Submit a job from a shell with the same token.
+
+```sh
+curl -i -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"source_url":"https://example.com/","destination":"example.html"}' \
+  http://127.0.0.1:8080/api/v1/downloads
+```
+
+Send one JSON object with `source_url` and `destination`. The source must use HTTP or HTTPS, and the destination must be a valid path relative to the configured download directory. Parent directories must already exist for the transfer to succeed. The API checks the URL and path syntax before enqueueing. It limits the body to 16 KiB and rejects unknown fields.
+
+A successful response returns `201 Created` with the current job snapshot. The worker may have started by the time the response arrives. Browser clients can read the `Location` response header when using the configured origin.
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+Location: /api/v1/downloads/EXAMPLE_JOB_ID
+
+{"id":"EXAMPLE_JOB_ID","destination":"example.html","status":"downloading","downloaded_bytes":0,"total_bytes":null}
+```
+
+Use the returned `Location` path or the job ID to fetch its current snapshot.
+
+```sh
+curl -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/downloads/JOB_ID
+```
+
+Lookup returns `200 OK` with the same JSON fields. `total_bytes` is `null` for an unknown size and `0` for a known empty file.
+
+List the first 20 paused downloads.
+
+```sh
+curl -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  'http://127.0.0.1:8080/api/v1/downloads?status=paused&limit=20&offset=0'
+```
+
+The list returns `200 OK` with a JSON array of snapshots, newest first. Jobs with the same creation time appear in ascending ID order. The API filters by status before applying the offset and limit. An empty page returns `[]`.
+
+| Optional parameter | Behavior |
+| --- | --- |
+| `status` | Omit or leave empty for all jobs. Otherwise use one of `queued`, `downloading`, `pausing`, `paused`, `retry_wait`, `completed`, `failed`, or `canceled`. |
+| `limit` | Maximum number of jobs to return, from 1 to 100. Defaults to 50. |
+| `offset` | Number of matching jobs to skip. Defaults to 0. |
+
+For the next page, keep the same filter and limit and increase the offset by the number of jobs returned. Each request reads the current jobs, so new jobs or status changes can shift page boundaries.
+
+Request a pause while a job is downloading.
+
+```sh
+curl -i -X POST -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/downloads/JOB_ID/pause
+```
+
+An accepted request returns `202 Accepted` with an empty body and a `Location` header pointing to `/api/v1/downloads/JOB_ID`. Fetch that path to check the outcome. The worker saves its checkpoint asynchronously. Repeating the request while the job is `pausing` or `paused` returns `409 Conflict`.
+
+Resume a paused job after its worker has released the slot.
+
+```sh
+curl -i -X POST -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/downloads/JOB_ID/resume
+```
+
+The manager places the job at the end of the FIFO queue and starts it when a slot is available. The response is `202 Accepted` with an empty body and a `Location` header for checking the job. Repeating the request while the job is queued or downloading returns `409 Conflict`.
+
+Cancel a queued, downloading, or paused job.
+
+```sh
+curl -i -X POST -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/downloads/JOB_ID/cancel
+```
+
+The API returns `202 Accepted` with an empty body and a `Location` header pointing to the job. Fetch that path to check the outcome of an active transfer, since the worker may still be stopping. Cancellation removes a waiting job from the queue or discards a paused job's partial file. The manager keeps the canceled record. Repeating the request for an already canceled job returns `202` again. A worker still finishing a pause or a completed or failed job yields `409 Conflict`.
+
+Retry a failed download.
+
+```sh
+curl -i -X POST -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/downloads/JOB_ID/retry
+```
+
+The manager resets progress to zero, clears the known total, and places the same job at the end of the FIFO queue. The next transfer starts from byte zero. An accepted request returns `202 Accepted` with an empty body and a `Location` header pointing to the job. Only a failed job without an active worker or pending publication can be retried. A repeated request while the job is queued or downloading returns `409 Conflict`.
+
+Remove a finished job record while keeping the downloaded file.
+
+```sh
+curl -i -X DELETE -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/downloads/JOB_ID
+```
+
+The manager removes the record from memory and the saved snapshot. A successful request returns `204 No Content`. A subsequent lookup or repeated delete returns `404 Not Found`. Only `completed`, `failed`, and `canceled` jobs qualify. Jobs with an active worker or a pending publication return `409 Conflict`. To remove a paused job, cancel it first so the manager can clean up its partial file.
+
+Application errors use `{"error":{"code":"...","message":"..."}}`.
+
+| Status | Code | When it occurs |
+| --- | --- | --- |
+| `400` | `invalid_json` | The body is malformed, contains an unknown field or wrong field type, or fails the single-object requirement |
+| `400` | `invalid_url` | The source URL is missing or invalid |
+| `400` | `invalid_destination` | The destination is missing or fails the filename policy |
+| `400` | `invalid_query` | The list query string is malformed |
+| `400` | `invalid_status` | The status is unknown or repeated |
+| `400` | `invalid_limit` | The limit is repeated or outside the integer range 1–100 |
+| `400` | `invalid_offset` | The offset is repeated or fails non-negative integer validation |
+| `401` | `unauthorized` | The backend token is unset or the request lacks a valid bearer token |
+| `403` | `origin_not_allowed` | The request's `Origin` differs from the configured frontend origin |
+| `403` | `method_not_allowed` | The browser preflight requests a method outside that route's allowed methods |
+| `404` | `download_not_found` | The requested job ID is unknown |
+| `409` | `invalid_state` | The job or worker state prevents the requested action |
+| `413` | `request_body_too_large` | The body exceeds 16 KiB |
+| `500` | `download_create_failed` | The backend could not enqueue the job or read its created snapshot |
+| `500` | `download_pause_failed` | The manager could not process the pause request |
+| `500` | `download_resume_failed` | The manager could not process the resume request |
+| `500` | `download_cancel_failed` | The manager could not process the cancellation or clean up a retained partial file |
+| `500` | `download_retry_failed` | The manager could not process the retry request |
+| `500` | `download_delete_failed` | The manager could not remove the job record or confirm that the snapshot was saved |
+
+### Progress and lifecycle events
+
+Open the authenticated Server-Sent Events (SSE) stream before submitting a download. The `-N` option tells curl to display messages as they arrive.
+
+```sh
+curl -N -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/events
+```
+
+The server returns `200 OK` with `Content-Type: text/event-stream`. Each event ends with a blank line. A stream can contain messages like these.
+
+```text
+: connected
+
+event: status
+data: {"id":"job-1","status":"queued"}
+
+event: status
+data: {"id":"job-1","status":"downloading"}
+
+event: progress
+data: {"id":"job-1","downloaded_bytes":10,"total_bytes":20,"bytes_per_second":5,"percent_completed":50,"eta_seconds":2}
+
+event: progress
+data: {"id":"job-1","downloaded_bytes":20,"total_bytes":20,"bytes_per_second":5,"percent_completed":100,"eta_seconds":0}
+
+event: status
+data: {"id":"job-1","status":"completed"}
+
+event: deleted
+data: {"id":"job-1"}
+
+```
+
+Progress reports use `null` for unknown totals and omit speed, percentage, and ETA when unavailable. The final progress report precedes the worker's outcome. Use the `status` event to confirm completion. A pause produces `pausing` followed by `paused` when the worker saves its checkpoint. A `deleted` event tells the client to remove that record from its list.
+
+The server sends a `: heartbeat` comment every 15 seconds and allows five seconds for each write. If a subscriber's 32-event queue is full when the next event arrives, the manager closes that subscription. The server also closes subscriptions during shutdown.
+
+The stream carries live events only. After connecting or reconnecting, fetch `GET /api/v1/downloads` to refresh the current records. Browser clients can use streaming `fetch` with the bearer token in the `Authorization` header.
+
+### Restart and recovery
+
+Restart with the same `-metadata-dir` and `-download-dir` so the backend can find both the snapshot and the partial files it references. The default snapshot is `./.downloader/jobs.json`. A missing snapshot starts an empty manager. Restored queued jobs start after the listener binds. Transfers interrupted before finalization return as paused.
+
+| Startup message | What it means |
+| --- | --- |
+| `data directory is already in use by a backend` | Another instance owns an overlapping data directory. Stop that instance or choose separate directory trees. |
+| `load job snapshot` | The snapshot could not be read or validated. Startup stops so the existing metadata and files can be inspected. |
+| `could not recover publication` | The affected job could not be finalized, for example because an unrelated file occupies the destination. Recovery keeps the pending record so a later startup can retry after the conflict is resolved. |
+| `preserved unreferenced partial candidate` or `preserved abandoned snapshot file` | Startup found a file outside normal recovery and left it on disk. |
+
+See [Milestone 5](#8-milestone-5--persistence-and-restart-recovery-complete) for the recovery rules and [Testing and release checks](#12-testing-and-release-checks) for the restart tests.
 
 ## 1. Scope and first release
 
@@ -135,13 +333,14 @@ Backend/
 │       └── main.go          # Isolated diagnostic heap measurements
 ├── docs/                    # Memory report and raw measurement data
 ├── internal/
-│   ├── api/                 # HTTP routes, validation, response types, events
+│   ├── api/                 # HTTP routes, authentication, and CORS
+│   │   └── handlers/        # Endpoint implementations, JSON responses, and SSE
 │   ├── config/              # Configuration loading and validation
 │   ├── download/            # Transfer engine, HTTP handling, resume logic
-│   ├── manager/             # Queue, state transitions, worker coordination
+│   ├── fsstate/             # Directory ownership and filesystem sync
+│   ├── manager/             # Queue, state transitions, workers, and event delivery
 │   ├── model/               # Download state and shared domain types
 │   └── store/               # Persistence and recovery
-└── testdata/                # Small deterministic test fixtures
 ```
 
 Keep `main.go` focused on wiring components together. The transfer engine should not depend on HTTP API handlers, and the manager should own lifecycle decisions. Use small interfaces at boundaries that need substitution, such as storage and the transfer runner; avoid creating an abstraction for every type.
@@ -213,7 +412,7 @@ case err != nil:
 
 The idle timer starts for each body read and stops when that read returns. Connection setup, TLS negotiation, and waiting for response headers use the separate transport timeouts. No short whole-download timeout is set on the shared client. The executable currently creates that client for future integration; calling the engine still requires supplying a client explicitly.
 
-Active-request cancellation, 64 MiB output size, unknown-length responses, non-200 responses, stalled-transfer cleanup, healthy progress beyond the idle-timeout duration, filename validation, and error classification are covered by tests. Isolated measurements provide sampled heap evidence for 1, 16, 32, and 64 MiB transfers; see the report for methodology and limits. The configured client exists in `run` but will be passed to the manager when that component is introduced. The transfer timeout must be positive; callers can identify a stalled transfer with `errors.Is(err, download.ErrTransferIdleTimeout)`.
+Active-request cancellation, 64 MiB output size, unknown-length responses, non-200 responses, stalled-transfer cleanup, healthy progress beyond the idle-timeout duration, filename validation, and error classification are covered by tests. Isolated measurements provide sampled heap evidence for 1, 16, 32, and 64 MiB transfers. See the report for methodology and limits. The manager uses the HTTP client configured in `cmd/downloader.run`. The transfer timeout must be positive. Callers can identify a stalled transfer with `errors.Is(err, download.ErrTransferIdleTimeout)`.
 
 ### Handling download errors
 
@@ -277,7 +476,7 @@ Treat URL paths and `Content-Disposition` filenames as untrusted suggestions. St
 - `download.DownloadWithProgress` reports response size and cumulative bytes written. `download.DownloadWithState` stores those updates and optionally publishes snapshots immediately before copying, at most once per 250 ms during copying, and once after the transfer ends. Use the returned error to determine the transfer outcome.
 - Published snapshots report speed over a five-second sample window. Percentage requires a known positive total. ETA also requires a positive available speed and a downloaded count no greater than the total.
 
-The supported lifecycle transitions are:
+The model permits these lifecycle transitions. The manager currently uses explicit retry from `failed`. Automatic retry through `retry_wait` is planned for Milestone 7.
 
 ```text
 queued -> downloading -> completed
@@ -303,68 +502,81 @@ Tests verify concurrent snapshot reads, unknown and zero-size responses, allowed
 ## 6. Milestone 3 — Queue and bounded concurrency (complete)
 
 - [x] `Manager.Enqueue` rejects duplicate IDs and adds jobs to the FIFO queue. `claimNext` transitions the oldest queued job to `downloading` and reserves a slot under the manager lock.
-- [x] The scheduler runs after an enqueue and after each worker finishes. Workers call `DownloadWithState` outside the manager lock, record `completed`, `failed`, or `canceled`, and release their slots.
-- [x] Each active job has its own cancelable context. Canceling a waiting job removes it from the queue. Canceling an active job lets the engine clean up its partial file before the worker releases its slot. Both paths retain the canceled record in memory.
-- [x] `Shutdown` stops admitting and claiming jobs, cancels active workers, and waits for cleanup and final status updates. Pending jobs remain queued in memory. Saving them across restarts belongs to Milestone 5.
+- [x] The scheduler runs at startup, after enqueue or resume, and after a worker finishes. Workers run the transfer outside the manager state lock, record the outcome, and release their slots.
+- [x] Each active job has its own cancelable context. Canceling a waiting job removes it from the queue. Canceling an active job lets the engine clean up its partial file before the worker releases its slot. Both paths retain the canceled record in the registry.
+- [x] `Shutdown` stops admitting and claiming jobs, signals active workers, and waits for them to finish. The in-memory manager cancels active transfers. The persistent manager pauses them and keeps waiting jobs in FIFO order.
 
-The current limit applies to active files, including resumed downloads. Keep network requests, disk operations, and event delivery outside the manager lock.
+The active limit applies to both fresh and resumed downloads.
 
 **Complete when:** adding more jobs than the active limit leaves excess jobs queued, canceling one does not affect others, and shutdown leaves no running workers.
 
 ## 7. Milestone 4 — Safe pause and resume (complete)
 
-- `Manager.Pause(id)` signals an active worker. After closing the partial, the worker saves the checkpoint and paused status together, then releases its slot. A pause before any data is available can have an empty checkpoint. `Manager.Resume(id)` requeues the paused job at the end of the FIFO once its worker has released the slot.
+- `Manager.Pause(id)` signals an active worker. After syncing and closing the partial, the worker records the checkpoint and paused status together, then releases its slot. A pause before any data is available can have an empty checkpoint. `Manager.Resume(id)` requeues the paused job at the end of the FIFO once its worker has released the slot.
 - The engine opens the retained partial through `os.Root` and checks its size before using a saved offset. It requests identity encoding and sends `Range: bytes=N-` and `If-Range` only to the URL that supplied the checkpoint. It prefers a strong ETag. With no ETag, it can use a valid `Last-Modified` when the response's `Date` is at least a minute later. The download works with GET alone. [HTTP validator rules](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.2.2)
 - A valid `206 Partial Content` must cover the remaining file at the saved offset. The engine checks the encoding, the range and total, any returned validator, and the actual body length. A second pause can preserve additional bytes and advance the offset.
 - A full `200 OK` uses a fresh temporary file and starts at byte zero. A `416 Range Not Satisfiable` or unusable `206` triggers one unconditional GET. Even a `416` reporting the local file's length uses that conservative restart policy. Missing validators and missing or inconsistent local partials also start from zero.
 - Publication keeps the no-overwrite guarantee. A successful replacement retires the previous partial. Canceling a paused job removes its retained partial and clears the checkpoint.
 
-The tests cover a real range-capable HTTP server, byte-zero fallbacks, changed validators and redirect targets, repeat pauses, FIFO requeueing, and partial-file cleanup. Job records and checkpoints live in memory until Milestone 5 adds recovery across process restarts.
+The tests cover a real range-capable HTTP server, byte-zero fallbacks, changed validators and redirect targets, repeat pauses, FIFO requeueing, and partial-file cleanup.
 
-## 8. Milestone 5 — Persistence and restart recovery
+## 8. Milestone 5 — Persistence and restart recovery (complete)
 
-For an initial single-process implementation, a versioned JSON snapshot is sufficient. Store it outside the output files and serialize writes through one owner. If scale or transactional updates later justify a database, replace the store implementation behind a small interface.
+Version 1 of `jobs.json` stores job IDs, source URLs, destinations, lifecycle states, timestamps, resume checkpoints, pending publications, and FIFO queue order. The store syncs and closes a temporary file in the metadata directory before replacing the previous snapshot.
 
-- Save job identity, state, validators, paths, byte checkpoints, and retry metadata.
-- Write snapshots to a temporary file in the same directory, flush and close, then replace the old snapshot. Account for platform-specific replacement and directory-sync behavior when defining crash durability.
-- Checkpoint periodically and at lifecycle transitions rather than on every buffer write.
-- On startup, validate the schema and reconcile metadata with partial and final files.
-- Restore previously active jobs as paused/recoverable; do not blindly trust saved `downloading` state.
-- Handle missing partial files, truncated files, corrupt metadata, and orphaned partial files explicitly.
-- Make finalization recoverable if a crash occurs between publishing the file and marking its record complete.
-- Prevent two backend processes from modifying the same metadata store and partial files.
+- Startup validates the version, job IDs, statuses, and queue consistency. Jobs saved as `downloading` or `pausing` come back as `paused`. Recovery keeps a checkpoint when a regular partial contains at least the saved byte count. A missing or shorter partial resets progress to zero.
+- Startup leaves extra bytes on disk. After a valid `206`, the engine trims those bytes from the opened partial before appending. If the final destination already exists, the engine stops before changing the partial because the two paths may be hard links to the same file.
+- The manager saves enqueue, claim, resume, cancellation, and worker outcomes, including a completed pause. A write failure before snapshot replacement rolls back a queue change. A sync failure after replacement reports that the new snapshot is visible and retains any partial file either version may need.
+- For a full response with a usable resume validator or a validated ranged response, the manager attempts a checkpoint on the first successful write after `-checkpoint-interval` has elapsed since the transfer started or the last attempt finished. The engine syncs the partial and its directory before saving the offset. A periodic save failure is logged and the transfer continues.
+- If a ranged response must be rolled back after a checkpoint attempt, the manager saves the original offset before truncating the partial. A failed reset stops the fallback and surfaces the error.
+- On graceful shutdown, the persistent manager requests a pause for each active transfer and waits for its worker to save the outcome. Paused jobs and waiting jobs are available after restart.
+- After the HTTP listener binds, startup schedules restored queued jobs in FIFO order within `-max-active`. Paused jobs wait for an explicit resume.
+- Before publication, the engine syncs the complete partial and the manager saves its path and verified size in a pending publication record. The engine creates the final name with a no-overwrite hard link. The manager saves `completed` before removing the partial name.
+- Startup can publish a staged partial or recognize a final name that points to the same file. If an unrelated file occupies the destination, startup marks the affected job failed and preserves both files and the pending record for later recovery.
+- Startup scans the download tree for unreferenced `.download-*.part` files and the metadata directory for abandoned `.snapshot-*.tmp` files. It logs and preserves those files for inspection. A partial referenced by a checkpoint or a pending publication stays available to recovery.
 
-**Complete when:** stopping and restarting the process preserves queued/paused jobs and never silently loses or duplicates completed data. Include crash-recovery tests around checkpointing and finalization.
+Keep the manager's `lifecycleMu` during development. It serializes lifecycle changes and snapshot writes while the manager releases `mu` during disk I/O. At the end of project development, review whether the separate lock serves a concrete purpose, such as letting read-only operations proceed during a save. If no use has emerged, remove `lifecycleMu` and preserve lifecycle and snapshot ordering with one manager mutex.
 
-## 9. Milestone 6 — Expose a frontend API
+### Filesystem behavior
 
-Use `net/http` to expose a versioned JSON API. Implement handlers after the manager works independently.
+Run the backend as a single local user on local filesystems that support hard links and the platform's advisory locks. The backend takes exclusive locks on its metadata and download trees and shared locks on their ancestors. It releases the locks after workers finish, and the OS releases them after process exit. Linux and macOS lock the directories directly. Windows uses per-user byte-range locks keyed by directory identity. [Windows file locking](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)
 
-| Method | Route | Behavior |
-| --- | --- | --- |
-| GET | `/healthz` | Report process readiness |
-| POST | `/api/v1/downloads` | Validate and enqueue a URL; return `201` with its record |
-| GET | `/api/v1/downloads` | List records with pagination/filtering |
-| GET | `/api/v1/downloads/{id}` | Return a download snapshot |
-| POST | `/api/v1/downloads/{id}/pause` | Request pause |
-| POST | `/api/v1/downloads/{id}/resume` | Queue a paused download |
-| POST | `/api/v1/downloads/{id}/cancel` | Stop work and clean up partial data |
-| POST | `/api/v1/downloads/{id}/retry` | Queue a failed download |
-| DELETE | `/api/v1/downloads/{id}` | Remove an inactive record; retain the completed file |
-| GET | `/api/v1/events` | Stream progress and lifecycle events using SSE |
+On Linux, the backend syncs file data and the containing directory around checkpoint and publication commits. On macOS, it also requests `F_FULLFSYNC` where the filesystem supports it. On Windows, it flushes file data and requests write-through snapshot replacement in the same directory. Windows has no directory sync step in this implementation, so its recovery contract covers process restart. Physical power-loss behavior depends on the filesystem and storage device. [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html) · [Apple fsync](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html) · [Windows MoveFileEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
 
-Return `202` for accepted asynchronous transitions, `404` for unknown IDs, `409` for invalid state transitions, and `400` for invalid input. Document idempotent responses for repeated actions. Use a stable error shape such as `{"error":{"code":"invalid_url","message":"An HTTP or HTTPS URL is required"}}`.
+The process-restart tests kill a child downloader after a checkpoint and at both publication boundaries. They verify that a second backend cannot use overlapping directories, that queued and paused jobs can be recovered, and that two successive restarts preserve a single completed file.
 
-Limit request bodies, validate fields, and set server timeouts appropriately. Allow long-lived SSE connections without a short global write timeout; use heartbeats and bounded subscriber queues. Slow or disconnected clients must not block download workers. On reconnect, clients should fetch a fresh snapshot unless event replay is explicitly implemented.
+The race suite and process-restart tests ran on macOS. Linux and Windows builds were verified by cross-compiling. Physical power-loss behavior was not tested.
 
-Keep the service on loopback, require a per-session API token for control and event access, validate request origins, and allow only explicitly configured frontend origins through CORS. Loopback binding alone does not prevent requests from malicious websites. Avoid tokens in query strings; the frontend can consume SSE through authenticated streaming `fetch`.
+## 9. Milestone 6 — Expose a frontend API (complete)
 
-**Complete when:** the frontend can control jobs and observe progress, with documented request/response examples and tests for validation, errors, authentication, and state conflicts.
+The backend uses `net/http` for its versioned JSON API and event stream. [Route registrations](internal/api/routes.go)
+
+| Method | Route | Status | Behavior |
+| --- | --- | --- | --- |
+| GET | `/healthz` | Available | Report process readiness |
+| POST | `/api/v1/downloads` | Available | Validate and enqueue a URL, then return `201` with its snapshot |
+| GET | `/api/v1/downloads/{id}` | Available | Return a download snapshot |
+| GET | `/api/v1/downloads` | Available | List records with status filtering and pagination |
+| POST | `/api/v1/downloads/{id}/pause` | Available | Request pause |
+| POST | `/api/v1/downloads/{id}/resume` | Available | Queue a paused download |
+| POST | `/api/v1/downloads/{id}/cancel` | Available | Stop work and clean up partial data |
+| POST | `/api/v1/downloads/{id}/retry` | Available | Queue a failed download |
+| DELETE | `/api/v1/downloads/{id}` | Available | Remove a finished record and retain the completed file |
+| GET | `/api/v1/events` | Available | Stream progress and lifecycle events using SSE |
+
+The API returns `202` for accepted control requests, `204` for successful record deletion, `404` for unknown IDs, `409` for state conflicts, and `400` for invalid input. [Job control examples](#download-submission-lookup-listing-and-job-control) cover repeated requests and error responses.
+
+The server binds to loopback and requires a session token for job control and events. It validates browser origins against the configured frontend origin. [The SSE handler](internal/api/handlers/get_events.go) flushes each message and sets a deadline per write. [The manager](internal/manager/events.go) publishes through bounded channels so a slow client cannot block a worker.
+
+**Verified:** a live download produced `queued → downloading → progress → progress → completed` and the server shut down cleanly with the stream open. The number of progress messages varies with transfer duration. Tests cover authentication, origin checks, state conflicts, event formatting, and slow subscribers.
 
 ## 10. Milestone 7 — Retries, integrity, and resource limits
 
+**Next step.** Define a retry policy for `download.Error` using its `Kind` and wrapped causes. For HTTP failures, inspect `download.HTTPStatusError.StatusCode` with `errors.As`. Start with table-driven tests for transient failures, permanent failures, and cancellation before adding timers or changing the queue. [Transfer error types](internal/download/errors.go)
+
 - Retry transient transport failures and selected server responses with bounded exponential backoff and jitter.
 - Honor valid `Retry-After` values within configured limits. Do not automatically retry permanent input, permission, or disk-space errors.
+- Persist retry metadata when retry scheduling is implemented.
 - Reuse safe resume rules for retries and make backoff interruptible by pause/cancel/shutdown.
 - Add total and per-host connection limits, queue limits, buffer limits, and an idle-transfer timeout.
 - Handle unavailable disk-space information and out-of-space write failures. A free-space precheck cannot guarantee success.
@@ -404,6 +616,12 @@ go test -count=1 -v -run '^TestDownloadTruncatedResponse$' ./internal/download
 # Check cancellation and stalled-transfer handling.
 go test -v -run '^TestDownload(Cancellation|IdleTimeout|ContinuesWithProgress|RejectsInvalidIdleTimeout)$' ./internal/download
 
+# Check API authentication, request validation, and the POST-to-GET flow.
+go test -race -count=1 ./internal/api
+
+# Check SSE framing, access, heartbeats, and subscriber cleanup.
+go test -race -count=1 -run '^Test(Events|Subscribe|Publish|CloseSubscriptions)' ./internal/api ./internal/manager
+
 # Run every backend package with the race detector.
 go test -race ./...
 ```
@@ -413,6 +631,8 @@ go test -race ./...
 Tests live in `*_test.go` files and use functions such as `func TestDownloadCancellation(t *testing.T)`. `t.Fatal` fails and stops the current test. For an expected failure, assert that the returned error is present (`if err == nil { t.Fatal(...) }`). Directories created with `t.TempDir()` are automatically removed after each test; successful test downloads will not remain on disk afterward. The truncated-response test should leave no output even before that automatic cleanup.
 
 The transfer integration tests use temporary loopback listeners to exercise the real transfer function. Run them in an environment that permits local listeners. The manager tests use a controlled HTTP transport to verify FIFO scheduling, slot release, cancellation isolation, repeat pauses, partial-file cleanup, and shutdown waiting for workers. Run the manager and model checks with `go test -race -count=1 ./internal/manager ./internal/model`.
+
+The persistence tests cover snapshot validation and replacement, exclusive ownership, orphan reporting, saved FIFO order, checkpoints, rollback after a failed save, and loading the snapshot at startup. Run them with `go test -race -count=1 ./internal/fsstate ./internal/store ./internal/manager ./cmd/downloader`. Use `go test -race -count=1 -run '^TestProcessRestart' ./internal/manager` to run only the subprocess recovery tests.
 
 Current transfer tests include:
 

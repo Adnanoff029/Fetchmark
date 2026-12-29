@@ -15,6 +15,32 @@ import (
 	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
+// CheckSavedPartial reports whether a regular partial contains the saved offset.
+func CheckSavedPartial(root *os.Root, destination string, checkpoint *model.ResumeCheckpoint) (bool, error) {
+	if checkpoint == nil || checkpoint.WrittenBytes <= 0 {
+		return false, nil
+	}
+	if err := ValidateDestination(destination); err != nil {
+		return false, fmt.Errorf("validate saved destination: %w", err)
+	}
+	name := checkpointPartialName(destination, checkpoint.PartialPath)
+	if name == "" {
+		return false, nil
+	}
+
+	path := filepath.Join(filepath.Dir(destination), name)
+	info, err := root.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("inspect saved partial %q: %w", path, err)
+	}
+
+	return info.Mode().IsRegular() && info.Size() >= checkpoint.WrittenBytes, nil
+}
+
 // validateResumeResponse checks that a response covers the entire remaining
 // interval and returns the number of bytes the caller must read from its body.
 func validateResumeResponse(response *http.Response, checkpoint model.ResumeCheckpoint) (int64, error) {
@@ -155,6 +181,16 @@ func setResumeHeaders(request *http.Request, checkpoint model.ResumeCheckpoint) 
 	return true
 }
 
+const (
+	partialFilenamePrefix = ".download-"
+	partialFilenameSuffix = ".part"
+)
+
+// IsPartialFilename reports whether a base name matches the engine's partial files.
+func IsPartialFilename(name string) bool {
+	return strings.HasPrefix(name, partialFilenamePrefix) && strings.HasSuffix(name, partialFilenameSuffix)
+}
+
 func checkpointPartialName(destination, partialPath string) string {
 	if !filepath.IsLocal(partialPath) {
 		return ""
@@ -162,8 +198,7 @@ func checkpointPartialName(destination, partialPath string) string {
 	partialPath = filepath.Clean(partialPath)
 	destination = filepath.Clean(destination)
 	name := filepath.Base(partialPath)
-	if filepath.Dir(partialPath) != filepath.Dir(destination) || partialPath == destination ||
-		!strings.HasPrefix(name, ".download-") || !strings.HasSuffix(name, ".part") {
+	if filepath.Dir(partialPath) != filepath.Dir(destination) || partialPath == destination || !IsPartialFilename(name) {
 		return ""
 	}
 	return name
@@ -175,7 +210,7 @@ func DiscardPartial(downloadDir, destination string, checkpoint *model.ResumeChe
 		return nil
 	}
 	name := checkpointPartialName(destination, checkpoint.PartialPath)
-	if name == "" || validateDestination(destination) != nil {
+	if name == "" || ValidateDestination(destination) != nil {
 		return errors.New("invalid checkpoint path")
 	}
 	root, err := os.OpenRoot(downloadDir)
@@ -232,14 +267,43 @@ func openResumePartial(root *os.Root, checkpoint model.ResumeCheckpoint) (*os.Fi
 		file.Close()
 		return nil, errors.New("resume partial changed while opening it")
 	}
-	if size := openedInfo.Size(); size != checkpoint.WrittenBytes {
+	if size := openedInfo.Size(); size < checkpoint.WrittenBytes {
 		file.Close()
-		return nil, fmt.Errorf("resume partial has %d bytes, checkpoint expects %d", size, checkpoint.WrittenBytes)
+		return nil, fmt.Errorf("resume partial has %d bytes, checkpoint requires at least %d", size, checkpoint.WrittenBytes)
 	}
 	return file, nil
 }
 
-func appendResumeBody(ctx context.Context, file *os.File, reader io.Reader, offset, expected int64, onWrite func(int64)) (int64, error) {
+// prepareResumePartial checks the opened file after the range response has
+// been validated and discards bytes beyond the saved offset.
+func prepareResumePartial(parent *os.Root, file *os.File, name, destination string, offset int64) error {
+	opened, statErr := file.Stat()
+	current, pathErr := parent.Lstat(name)
+	if statErr != nil || pathErr != nil {
+		return failure(KindFilesystem, "inspect resume partial before appending", errors.Join(statErr, pathErr))
+	}
+	if !os.SameFile(opened, current) {
+		return failure(KindFilesystem, "prepare resume partial", errors.New("resume partial changed"))
+	}
+
+	// A crash after publication can leave both paths linked to the same file.
+	if _, err := parent.Lstat(filepath.Base(destination)); err == nil {
+		return failure(KindFilesystem, "check resume destination", fmt.Errorf("%q: %w", destination, os.ErrExist))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return failure(KindFilesystem, "check resume destination", err)
+	}
+
+	if opened.Size() > offset {
+		if err := file.Truncate(offset); err != nil {
+			return failure(KindFilesystem, "trim resume partial to checkpoint", err)
+		}
+	}
+	return nil
+}
+
+func appendResumeBody(ctx context.Context, file *os.File, reader io.Reader, offset, expected int64,
+	onWrite func(int64), afterWrite func(int64) error, rollback func() error,
+) (int64, error) {
 	info, err := file.Stat()
 	if err != nil {
 		return 0, failure(KindFilesystem, "inspect resume partial", err)
@@ -252,8 +316,8 @@ func appendResumeBody(ctx context.Context, file *os.File, reader io.Reader, offs
 	}
 
 	var writer io.Writer = file
-	if onWrite != nil {
-		writer = &progressWriter{writer: file, onProgress: onWrite}
+	if onWrite != nil || afterWrite != nil {
+		writer = &progressWriter{writer: file, onProgress: onWrite, afterWrite: afterWrite}
 	}
 	written, err := copyBody(writer, io.LimitReader(reader, expected))
 	if err == nil && written != expected {
@@ -271,7 +335,7 @@ func appendResumeBody(ctx context.Context, file *os.File, reader io.Reader, offs
 		(errors.Is(err, context.Canceled) || errors.Is(err, ErrPauseRequested))) {
 		return written, err
 	}
-	if rollbackErr := file.Truncate(offset); rollbackErr != nil {
+	if rollbackErr := rollback(); rollbackErr != nil {
 		return 0, failure(KindFilesystem, "restore resume partial", errors.Join(rollbackErr, err))
 	}
 	return 0, err
@@ -280,9 +344,13 @@ func appendResumeBody(ctx context.Context, file *os.File, reader io.Reader, offs
 // finishResume returns retry only when a fresh GET can recover from a bad range.
 func finishResume(ctx context.Context, cancel context.CancelCauseFunc, parent *os.Root, file *os.File, closeFile func() error,
 	name, destination string, response *http.Response, checkpoint model.ResumeCheckpoint, expected int64,
-	idleTimeout time.Duration, onProgress func(Progress), onPaused func(model.ResumeCheckpoint) error, responseURL string,
+	idleTimeout time.Duration, onProgress func(Progress), onPaused func(model.ResumeCheckpoint) error,
+	responseURL string, options *checkpointOptions,
 ) (retry bool, err error) {
 	offset := checkpoint.WrittenBytes
+	if err := prepareResumePartial(parent, file, name, destination, offset); err != nil {
+		return false, err
+	}
 	total := offset + expected
 	report := func(written int64) {
 		if onProgress != nil {
@@ -291,7 +359,38 @@ func finishResume(ctx context.Context, cancel context.CancelCauseFunc, parent *o
 	}
 	report(0)
 	reader := &idleReader{reader: response.Body, timeout: idleTimeout, cancel: cancel}
-	written, appendErr := appendResumeBody(ctx, file, reader, offset, expected, report)
+	original := checkpoint
+	checkpointAttempted := false
+	var afterWrite func(int64) error
+
+	if options != nil && options.reset != nil {
+		resumeOptions := *options
+		save := resumeOptions.save
+		resumeOptions.save = func(next model.ResumeCheckpoint) error {
+			checkpointAttempted = true
+			return save(next)
+		}
+		template := original
+		template.TotalBytes = total
+		template.TotalKnown = true
+		template.ResponseURL = responseURL
+
+		hook := newCheckpointHook(parent, file, template, resumeOptions)
+		afterWrite = func(appended int64) error {
+			return hook(offset + appended)
+		}
+	}
+
+	rollback := func() error {
+		if checkpointAttempted {
+			if err := options.reset(original); err != nil {
+				return fmt.Errorf("reset resume checkpoint: %w", err)
+			}
+		}
+		return file.Truncate(offset)
+	}
+
+	written, appendErr := appendResumeBody(ctx, file, reader, offset, expected, report, afterWrite, rollback)
 	pauseRequested := errors.Is(context.Cause(ctx), ErrPauseRequested)
 	if appendErr != nil {
 		var transferErr *Error
@@ -300,8 +399,8 @@ func finishResume(ctx context.Context, cancel context.CancelCauseFunc, parent *o
 			return false, appendErr
 		}
 		if pauseRequested && onPaused != nil {
-			if err := closeFile(); err != nil {
-				return false, failure(KindFilesystem, "close paused resume partial", err)
+			if err := syncAndClosePausedPartial(parent, file, closeFile); err != nil {
+				return false, errors.Join(err, appendErr)
 			}
 			checkpoint.WrittenBytes += written
 			checkpoint.TotalBytes, checkpoint.TotalKnown = total, true
@@ -318,26 +417,18 @@ func finishResume(ctx context.Context, cancel context.CancelCauseFunc, parent *o
 		return classified && transferErr.Kind == KindProtocol, appendErr
 	}
 	if ctx.Err() != nil && !pauseRequested {
-		err := file.Truncate(offset)
+		err := rollback()
 		report(0)
 		return false, interrupted(ctx, "resume stopped", err)
 	}
 
-	opened, statErr := file.Stat()
-	current, pathErr := parent.Lstat(name)
-	if statErr != nil || pathErr != nil {
-		return false, failure(KindFilesystem, "inspect resumed partial before publication", errors.Join(statErr, pathErr))
+	keepPartial, err := publishPartial(parent, file, closeFile, name, destination, total, options)
+	if err != nil {
+		return false, err
 	}
-	if !os.SameFile(opened, current) || opened.Size() != total {
-		return false, failure(KindFilesystem, "publish resumed download", errors.New("resume partial changed"))
+	if !keepPartial {
+		parent.Remove(name)
 	}
-	if err := closeFile(); err != nil {
-		return false, failure(KindFilesystem, "close resumed partial", err)
-	}
-	if err := parent.Link(name, filepath.Base(destination)); err != nil {
-		return false, failure(KindFilesystem, "publish resumed download", err)
-	}
-	parent.Remove(name)
 	report(expected)
 	return false, nil
 }

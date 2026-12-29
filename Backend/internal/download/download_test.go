@@ -306,6 +306,100 @@ func TestDownloadWithStateResumesPartial(t *testing.T) {
 	}
 }
 
+func TestDownloadWithStateRecoversPartialWithExtraBytes(t *testing.T) {
+	const (
+		sourceURL   = "https://example.com/file"
+		partial     = ".download-recovery.part"
+		destination = "file"
+		initial     = "abcdTAIL"
+		complete    = "abcd123"
+		validator   = `"v1"`
+	)
+	for _, test := range []struct {
+		name     string
+		hardLink bool
+		badRange bool
+	}{
+		{name: "valid range trims the tail"},
+		{name: "published hard link is preserved", hardLink: true},
+		{name: "invalid range leaves the tail until fallback", badRange: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			partialPath := filepath.Join(dir, partial)
+			finalPath := filepath.Join(dir, destination)
+			if err := os.WriteFile(partialPath, []byte(initial), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if test.hardLink {
+				if err := os.Link(partialPath, finalPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			requests := 0
+			client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				requests++
+				data, err := os.ReadFile(partialPath)
+				if err != nil || string(data) != initial {
+					t.Errorf("partial before response %d = %q, error = %v, want %q", requests, data, err, initial)
+				}
+				if requests > 1 {
+					if got := request.Header.Get("Range"); got != "" {
+						t.Errorf("fallback Range = %q, want none", got)
+					}
+					return textResponse(request, http.StatusOK, complete), nil
+				}
+				if got := request.Header.Get("Range"); got != "bytes=4-" {
+					t.Errorf("Range = %q, want bytes=4-", got)
+				}
+				response := textResponse(request, http.StatusPartialContent, "123")
+				response.Header.Set("ETag", validator)
+				response.Header.Set("Content-Range", "bytes 4-6/7")
+				if test.badRange {
+					response.Header.Set("Content-Range", "bytes 5-6/7")
+				}
+				return response, nil
+			})}
+			state := model.NewDownloadState(model.Download{
+				SourceURL: sourceURL, Destination: destination, Status: model.StatusDownloading,
+				Checkpoint: &model.ResumeCheckpoint{
+					PartialPath: partial, WrittenBytes: 4, TotalBytes: 7, TotalKnown: true,
+					IfRange: validator, ResponseURL: sourceURL,
+				},
+			})
+			err := DownloadWithState(t.Context(), client, dir, state, time.Second, nil)
+			if test.hardLink {
+				if !errors.Is(err, os.ErrExist) || requests != 1 {
+					t.Fatalf("download error = %v, requests = %d, want os.ErrExist and one request", err, requests)
+				}
+				for _, path := range []string{partialPath, finalPath} {
+					if data, err := os.ReadFile(path); err != nil || string(data) != initial {
+						t.Errorf("contents of %q = %q, error = %v, want %q", path, data, err, initial)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantRequests := 1
+			if test.badRange {
+				wantRequests = 2
+			}
+			if requests != wantRequests {
+				t.Errorf("requests = %d, want %d", requests, wantRequests)
+			}
+			if data, err := os.ReadFile(finalPath); err != nil || string(data) != complete {
+				t.Errorf("published file = %q, error = %v, want %q", data, err, complete)
+			}
+			if _, err := os.Stat(partialPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stat retained partial = %v, want os.ErrNotExist", err)
+			}
+		})
+	}
+}
+
 func TestDownloadWithStateRestartsOnFullResponse(t *testing.T) {
 	const prefix = "abcd"
 	const replacement = "0123456789"
@@ -662,7 +756,7 @@ func TestValidateURL(t *testing.T) {
 		"http://example.com/file", "https://example.com/file?q=1",
 		"HTTP://example.com/file", "http://localhost:8080/file", "http://[::1]:8080/file",
 	} {
-		if err := validateURL(source); err != nil {
+		if err := ValidateURL(source); err != nil {
 			t.Errorf("rejected %q: %v", source, err)
 		}
 	}
@@ -673,7 +767,7 @@ func TestValidateURL(t *testing.T) {
 		"http://example.com:bad", "https://example.com/%zz",
 		"http://[invalid]/file", "http://::1/file",
 	} {
-		if err := validateURL(source); err == nil {
+		if err := ValidateURL(source); err == nil {
 			t.Errorf("accepted invalid URL %q", source)
 		}
 	}

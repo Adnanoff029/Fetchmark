@@ -22,15 +22,31 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	if cfg.TransferIdleTimeout != 30*time.Second {
 		t.Fatalf("unexpected transfer idle timeout default: %v", cfg.TransferIdleTimeout)
 	}
-	cfg, err = Load([]string{"-listen", "[::1]:0", "-max-active", "5", "-connect-timeout", "2s", "-transfer-idle-timeout", "3s", "-download-dir", t.TempDir()}, io.Discard)
+	if cfg.CheckpointInterval != 5*time.Second {
+		t.Fatalf("unexpected checkpoint interval default: %v", cfg.CheckpointInterval)
+	}
+	if cfg.TCPKeepAlive != 30*time.Second || cfg.MaxHeaderBytes != 16<<10 {
+		t.Fatalf("unexpected network defaults: keep-alive=%v, header limit=%d", cfg.TCPKeepAlive, cfg.MaxHeaderBytes)
+	}
+	cfg, err = Load([]string{
+		"-listen", "[::1]:0", "-max-active", "5", "-connect-timeout", "2s",
+		"-transfer-idle-timeout", "3s", "-checkpoint-interval", "7s", "-download-dir", t.TempDir(),
+		"-tcp-keep-alive", "45s", "-max-header-bytes", "8192", "-frontend-origin", "http://localhost:5173",
+	}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ListenAddress != "[::1]:0" || cfg.MaxActive != 5 || cfg.ConnectTimeout != 2*time.Second {
+	if cfg.ListenAddress != "[::1]:0" || cfg.MaxActive != 5 || cfg.ConnectTimeout != 2*time.Second || cfg.FrontendOrigin != "http://localhost:5173" {
 		t.Fatalf("overrides not applied: %+v", cfg)
 	}
 	if cfg.TransferIdleTimeout != 3*time.Second || cfg.IdleTimeout != 60*time.Second {
 		t.Fatalf("transfer and server idle timeouts must be independent: %+v", cfg)
+	}
+	if cfg.CheckpointInterval != 7*time.Second {
+		t.Fatalf("checkpoint interval = %v, want 7s", cfg.CheckpointInterval)
+	}
+	if cfg.TCPKeepAlive != 45*time.Second || cfg.MaxHeaderBytes != 8192 {
+		t.Fatalf("network overrides not applied: keep-alive=%v, header limit=%d", cfg.TCPKeepAlive, cfg.MaxHeaderBytes)
 	}
 }
 
@@ -45,6 +61,8 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"hostname", []string{"-listen", "example.com:8080"}, "loopback IP"},
 		{"missing port", []string{"-listen", "127.0.0.1"}, "IP and port"},
 		{"invalid port", []string{"-listen", "127.0.0.1:65536"}, "port must"},
+		{"wildcard frontend origin", []string{"-frontend-origin", "*"}, "HTTP or HTTPS origin"},
+		{"frontend origin with path", []string{"-frontend-origin", "http://localhost:5173/"}, "HTTP or HTTPS origin"},
 		{"zero workers", []string{"-max-active", "0"}, "at least 1"},
 		{"empty directory", []string{"-download-dir", " "}, "must not be empty"},
 		{"same directory", []string{"-download-dir", "data", "-metadata-dir", "./data"}, "different directories"},
@@ -52,8 +70,14 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"bad duration", []string{"-connect-timeout", "oops"}, "invalid value"},
 		{"unknown flag", []string{"-unknown"}, "flag provided but not defined"},
 		{"negative transfer idle timeout", []string{"-transfer-idle-timeout", "-1s"}, "-transfer-idle-timeout must be greater than zero"},
+		{"negative checkpoint interval", []string{"-checkpoint-interval", "-1s"}, "-checkpoint-interval must be greater than zero"},
+		{"negative TCP keep-alive", []string{"-tcp-keep-alive", "-1s"}, "-tcp-keep-alive must be greater than zero"},
+		{"zero header limit", []string{"-max-header-bytes", "0"}, "-max-header-bytes must be at least 1"},
 	}
-	for _, name := range []string{"connect-timeout", "tls-handshake-timeout", "response-header-timeout", "read-header-timeout", "idle-timeout", "shutdown-timeout", "transfer-idle-timeout"} {
+	for _, name := range []string{
+		"connect-timeout", "tcp-keep-alive", "tls-handshake-timeout", "response-header-timeout", "read-header-timeout",
+		"idle-timeout", "shutdown-timeout", "transfer-idle-timeout", "checkpoint-interval",
+	} {
 		cases = append(cases, struct {
 			name string
 			args []string

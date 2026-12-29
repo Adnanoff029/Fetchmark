@@ -21,7 +21,7 @@ func TestValidateDestinationAcceptsOrdinaryNames(t *testing.T) {
 		"a..b", "%2e%2e.txt", "100%.txt", "report (final).pdf",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := validateDestination(name); err != nil {
+			if err := ValidateDestination(name); err != nil {
 				t.Fatalf("rejected valid destination %q: %v", name, err)
 			}
 		})
@@ -39,13 +39,13 @@ func TestValidateDestinationRejectsUnsafeComponents(t *testing.T) {
 		"nested/bad\nname/file.txt", "invalid\xffname",
 	} {
 		t.Run(strconv.Quote(name), func(t *testing.T) {
-			if err := validateDestination(name); err == nil {
+			if err := ValidateDestination(name); err == nil {
 				t.Fatalf("accepted invalid destination %q", name)
 			}
 		})
 	}
 	if filepath.Separator != '\\' {
-		if err := validateDestination(`nested\file.txt`); err == nil {
+		if err := ValidateDestination(`nested\file.txt`); err == nil {
 			t.Fatal("backslashes must not be accepted as Unix filename characters")
 		}
 	}
@@ -62,7 +62,7 @@ func TestValidateDestinationRejectsReservedNames(t *testing.T) {
 			"nested/" + name + ".bin", name + "/file.txt",
 		} {
 			t.Run(destination, func(t *testing.T) {
-				if err := validateDestination(destination); err == nil {
+				if err := ValidateDestination(destination); err == nil {
 					t.Fatalf("accepted reserved destination %q", destination)
 				}
 			})
