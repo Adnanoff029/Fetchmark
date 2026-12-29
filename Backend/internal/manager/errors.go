@@ -11,4 +11,7 @@ var (
 
 	// ErrManagerClosed indicates that shutdown has started.
 	ErrManagerClosed = errors.New("the manager is closed")
+
+	// ErrQueueFull indicates that the FIFO has no space for another waiting job.
+	ErrQueueFull = errors.New("download queue is full")
 )

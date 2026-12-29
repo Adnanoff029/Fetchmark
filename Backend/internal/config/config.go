@@ -21,9 +21,13 @@ import (
 type Config struct {
 	ListenAddress         string
 	FrontendOrigin        string
+	AllowPrivateNetwork   bool
 	DownloadDir           string
 	MetadataDir           string
 	MaxActive             int
+	MaxQueued             int
+	MaxConns              int
+	MaxConnsPerHost       int
 	ConnectTimeout        time.Duration
 	TCPKeepAlive          time.Duration
 	TLSHandshakeTimeout   time.Duration
@@ -34,29 +38,86 @@ type Config struct {
 	ShutdownTimeout       time.Duration
 	TransferIdleTimeout   time.Duration
 	CheckpointInterval    time.Duration
+	Retry                 RetryPolicy
+}
+
+type RetryPolicy struct {
+	MaxRetries   int
+	InitialDelay time.Duration
+	MaxDelay     time.Duration
+}
+
+func DefaultRetryPolicy() RetryPolicy {
+	return RetryPolicy{MaxRetries: 3, InitialDelay: time.Second, MaxDelay: 30 * time.Second}
+}
+
+func (p RetryPolicy) Validate() error {
+	if p.MaxRetries < 0 {
+		return errors.New("-max-retries must be non-negative")
+	}
+	if p.InitialDelay <= 0 {
+		return errors.New("-retry-initial-delay must be greater than zero")
+	}
+	if p.MaxDelay < p.InitialDelay {
+		return errors.New("-retry-max-delay must be at least -retry-initial-delay")
+	}
+	return nil
+}
+
+// DefaultConfig returns the startup defaults before flag overrides and path resolution.
+func DefaultConfig() Config {
+	return Config{
+		ListenAddress:         "127.0.0.1:8080",
+		FrontendOrigin:        "",
+		AllowPrivateNetwork:   true,
+		DownloadDir:           "./downloads",
+		MetadataDir:           "./.downloader",
+		MaxActive:             3,
+		MaxQueued:             100,
+		MaxConns:              8,
+		MaxConnsPerHost:       2,
+		ConnectTimeout:        10 * time.Second,
+		TCPKeepAlive:          30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ReadHeaderTimeout:     5 * time.Second,
+		MaxHeaderBytes:        16 << 10,
+		IdleTimeout:           60 * time.Second,
+		ShutdownTimeout:       10 * time.Second,
+		TransferIdleTimeout:   30 * time.Second,
+		CheckpointInterval:    5 * time.Second,
+		Retry:                 DefaultRetryPolicy(),
+	}
 }
 
 // Load parses flags and returns validated configuration with absolute paths.
 // It does not create directories or start network services.
 func Load(args []string, output io.Writer) (Config, error) {
-	var cfg Config
+	cfg := DefaultConfig()
 	flags := flag.NewFlagSet("downloader", flag.ContinueOnError)
 	flags.SetOutput(output)
-	flags.StringVar(&cfg.ListenAddress, "listen", "127.0.0.1:8080", "loopback IP address and port (IPv6: [::1]:8080)")
-	flags.StringVar(&cfg.FrontendOrigin, "frontend-origin", "", "allowed HTTP or HTTPS browser origin, such as http://localhost:5173")
-	flags.StringVar(&cfg.DownloadDir, "download-dir", "./downloads", "directory for downloaded files")
-	flags.StringVar(&cfg.MetadataDir, "metadata-dir", "./.downloader", "directory for backend metadata")
-	flags.IntVar(&cfg.MaxActive, "max-active", 3, "maximum number of active downloads")
-	flags.DurationVar(&cfg.ConnectTimeout, "connect-timeout", 10*time.Second, "outbound connection timeout")
-	flags.DurationVar(&cfg.TCPKeepAlive, "tcp-keep-alive", 30*time.Second, "outbound TCP keep-alive interval")
-	flags.DurationVar(&cfg.TLSHandshakeTimeout, "tls-handshake-timeout", 10*time.Second, "outbound TLS handshake timeout")
-	flags.DurationVar(&cfg.ResponseHeaderTimeout, "response-header-timeout", 30*time.Second, "outbound response header timeout")
-	flags.DurationVar(&cfg.ReadHeaderTimeout, "read-header-timeout", 5*time.Second, "incoming request header timeout")
-	flags.IntVar(&cfg.MaxHeaderBytes, "max-header-bytes", 16<<10, "maximum size of incoming HTTP request headers in bytes")
-	flags.DurationVar(&cfg.IdleTimeout, "idle-timeout", 60*time.Second, "incoming keep-alive idle timeout")
-	flags.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", 10*time.Second, "graceful shutdown deadline")
-	flags.DurationVar(&cfg.TransferIdleTimeout, "transfer-idle-timeout", 30*time.Second, "maximum time waiting for download data during a body read")
-	flags.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", 5*time.Second, "minimum interval between active download checkpoint attempts")
+	flags.StringVar(&cfg.ListenAddress, "listen", cfg.ListenAddress, "loopback IP address and port (IPv6: [::1]:8080)")
+	flags.StringVar(&cfg.FrontendOrigin, "frontend-origin", cfg.FrontendOrigin, "allowed HTTP or HTTPS browser origin, such as http://localhost:5173")
+	flags.BoolVar(&cfg.AllowPrivateNetwork, "allow-private-network", cfg.AllowPrivateNetwork, "allow local and private-network downloads (false requires direct public IP connections)")
+	flags.StringVar(&cfg.DownloadDir, "download-dir", cfg.DownloadDir, "directory for downloaded files")
+	flags.StringVar(&cfg.MetadataDir, "metadata-dir", cfg.MetadataDir, "directory for backend metadata")
+	flags.IntVar(&cfg.MaxActive, "max-active", cfg.MaxActive, "maximum number of active downloads")
+	flags.IntVar(&cfg.MaxQueued, "max-queued", cfg.MaxQueued, "maximum number of waiting downloads")
+	flags.IntVar(&cfg.MaxConns, "max-conns", cfg.MaxConns, "maximum outbound HTTP connections across all hosts")
+	flags.IntVar(&cfg.MaxConnsPerHost, "max-conns-per-host", cfg.MaxConnsPerHost, "maximum outbound HTTP connections per host")
+	flags.DurationVar(&cfg.ConnectTimeout, "connect-timeout", cfg.ConnectTimeout, "outbound connection timeout")
+	flags.DurationVar(&cfg.TCPKeepAlive, "tcp-keep-alive", cfg.TCPKeepAlive, "outbound TCP keep-alive interval")
+	flags.DurationVar(&cfg.TLSHandshakeTimeout, "tls-handshake-timeout", cfg.TLSHandshakeTimeout, "outbound TLS handshake timeout")
+	flags.DurationVar(&cfg.ResponseHeaderTimeout, "response-header-timeout", cfg.ResponseHeaderTimeout, "outbound response header timeout")
+	flags.DurationVar(&cfg.ReadHeaderTimeout, "read-header-timeout", cfg.ReadHeaderTimeout, "incoming request header timeout")
+	flags.IntVar(&cfg.MaxHeaderBytes, "max-header-bytes", cfg.MaxHeaderBytes, "maximum size of incoming HTTP request headers in bytes")
+	flags.DurationVar(&cfg.IdleTimeout, "idle-timeout", cfg.IdleTimeout, "incoming keep-alive idle timeout")
+	flags.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "graceful shutdown deadline")
+	flags.DurationVar(&cfg.TransferIdleTimeout, "transfer-idle-timeout", cfg.TransferIdleTimeout, "maximum time waiting for download data during a body read")
+	flags.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", cfg.CheckpointInterval, "minimum interval between active download checkpoint attempts")
+	flags.IntVar(&cfg.Retry.MaxRetries, "max-retries", cfg.Retry.MaxRetries, "automatic retries per download (0 disables retries)")
+	flags.DurationVar(&cfg.Retry.InitialDelay, "retry-initial-delay", cfg.Retry.InitialDelay, "initial retry backoff before jitter")
+	flags.DurationVar(&cfg.Retry.MaxDelay, "retry-max-delay", cfg.Retry.MaxDelay, "maximum delay for automatic retries, including Retry-After")
 	if err := flags.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -91,6 +152,18 @@ func (cfg *Config) validate() error {
 	}
 	if cfg.MaxActive < 1 {
 		return errors.New("-max-active must be at least 1")
+	}
+	if cfg.MaxQueued < 1 {
+		return errors.New("-max-queued must be at least 1")
+	}
+	if cfg.MaxConns < 1 {
+		return errors.New("-max-conns must be at least 1")
+	}
+	if cfg.MaxConnsPerHost < 1 {
+		return errors.New("-max-conns-per-host must be at least 1")
+	}
+	if err := cfg.Retry.Validate(); err != nil {
+		return err
 	}
 	if cfg.MaxHeaderBytes < 1 {
 		return errors.New("-max-header-bytes must be at least 1")

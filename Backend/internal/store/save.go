@@ -54,6 +54,13 @@ func save(path string, snapshot Snapshot, syncDirectory func(string) error) erro
 	defer os.Remove(tempPath)
 	defer tempFile.Close()
 
+	info, err := tempFile.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect temporary snapshot: %w", err)
+	}
+	if err := fsstate.ProtectSnapshot(tempFile, info); err != nil {
+		return fmt.Errorf("protect temporary snapshot: %w", err)
+	}
 	if err := json.NewEncoder(tempFile).Encode(snapshot); err != nil {
 		return fmt.Errorf("encode snapshot: %w", err)
 	}

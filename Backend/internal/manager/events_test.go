@@ -68,6 +68,26 @@ func TestCloseSubscriptionsEndsCurrentAndLateStreams(t *testing.T) {
 	m.Shutdown()
 }
 
+func TestProgressEventsOmitRequestDetails(t *testing.T) {
+	m := NewManager(1, nil, "", 0)
+	defer m.Shutdown()
+	events, unsubscribe := m.Subscribe()
+	defer unsubscribe()
+	progress := &model.ProgressSnapshot{Download: model.Download{
+		SourceURL:       "https://example.com/file?token=private",
+		Checkpoint:      &model.ResumeCheckpoint{ResponseURL: "https://example.com/redirect?key=private"},
+		DownloadedBytes: 10,
+	}}
+	m.publishProgress("job", progress)
+	got := (<-events).Progress
+	if got == nil || got.SourceURL != "" || got.Checkpoint != nil || got.DownloadedBytes != 10 {
+		t.Fatal("progress event exposed request details or lost the byte count")
+	}
+	if progress.SourceURL == "" || progress.Checkpoint == nil {
+		t.Fatal("publishing changed the source snapshot")
+	}
+}
+
 func TestSubscribeDeliversToEachSubscriber(t *testing.T) {
 	m := NewManager(1, nil, "", 0)
 	first, unsubscribe := m.Subscribe()

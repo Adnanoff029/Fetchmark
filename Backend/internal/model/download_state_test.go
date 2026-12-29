@@ -6,6 +6,16 @@ import (
 	"time"
 )
 
+func TestDownloadStateOwnsExpectedSHA256(t *testing.T) {
+	digest := SHA256Digest{1}
+	state := NewDownloadState(Download{ExpectedSHA256: &digest})
+	digest[0] = 2
+	state.Snapshot().ExpectedSHA256[0] = 3
+	if got := state.Snapshot().ExpectedSHA256; got == nil || *got != (SHA256Digest{1}) {
+		t.Fatalf("checksum changed through another reference: %x", got)
+	}
+}
+
 func TestDownloadStateRejectedTransitionLeavesRecordUnchanged(t *testing.T) {
 	before := Download{ID: "job-1", Status: StatusQueued, UpdatedAt: time.Unix(1, 0)}
 	state := NewDownloadState(before)

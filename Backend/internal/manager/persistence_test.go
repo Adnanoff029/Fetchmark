@@ -69,7 +69,11 @@ func TestPersistentManagerSavesLifecycle(t *testing.T) {
 			return jobs
 		}
 
-		for _, id := range []string{"active", "b", "a"} {
+		digest := model.SHA256Digest{0x1a, 0xbc}
+		if err := m.EnqueueWithSHA256("active", "https://example.com/active", "active.bin", &digest); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"b", "a"} {
 			if err := m.Enqueue(id, "https://example.com/"+id, id+".bin"); err != nil {
 				t.Fatal(err)
 			}
@@ -102,6 +106,10 @@ func TestPersistentManagerSavesLifecycle(t *testing.T) {
 			t.Fatal("active job is missing after recovery")
 		}
 		restoredJob := restored.registry["active"].Snapshot()
+		if job.ExpectedSHA256 == nil || *job.ExpectedSHA256 != digest ||
+			restoredJob.ExpectedSHA256 == nil || *restoredJob.ExpectedSHA256 != digest {
+			t.Fatal("checksum was lost during pause or recovery")
+		}
 		if restoredJob.DownloadedBytes != 4 || !slices.Equal(restored.queue, []string{"a"}) {
 			t.Fatalf("reopened job = %+v, queue = %v", restoredJob, restored.queue)
 		}

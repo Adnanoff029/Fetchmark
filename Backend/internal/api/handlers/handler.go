@@ -20,7 +20,7 @@ const (
 )
 
 type DownloadJobs interface {
-	Enqueue(id, sourceURL, destination string) error
+	EnqueueWithSHA256(id, sourceURL, destination string, expected *model.SHA256Digest) error
 	Get(id string) (model.Download, bool)
 	List() []model.Download
 	Pause(id string) error
@@ -72,6 +72,8 @@ func writeActionResult(w http.ResponseWriter, r *http.Request, err error, action
 		WriteError(w, http.StatusNotFound, "download_not_found", "Download not found")
 	case errors.Is(err, manager.ErrInvalidState):
 		WriteError(w, http.StatusConflict, "invalid_state", conflictMessage)
+	case errors.Is(err, manager.ErrQueueFull):
+		WriteError(w, http.StatusServiceUnavailable, "queue_full", "Download queue is full")
 	default:
 		WriteError(w, http.StatusInternalServerError, "download_"+action+"_failed", "Could not "+action+" download")
 	}

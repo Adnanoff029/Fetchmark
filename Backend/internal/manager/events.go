@@ -51,6 +51,12 @@ func (m *Manager) CloseSubscriptions() {
 }
 
 func (m *Manager) Publish(event Event) {
+	if event.Progress != nil {
+		progress := *event.Progress
+		progress.SourceURL = ""
+		progress.Checkpoint = nil
+		event.Progress = &progress
+	}
 	m.eventsMu.Lock()
 	defer m.eventsMu.Unlock()
 

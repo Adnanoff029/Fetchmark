@@ -112,6 +112,17 @@ func TestIsRetryable(t *testing.T) {
 			err:  failure(KindFilesystem, "write file", os.ErrPermission),
 			want: false,
 		},
+		{
+			name: "disk full",
+			err:  failure(KindFilesystem, "write file", syscall.ENOSPC),
+			want: false,
+		},
+		{
+			name: "disk full during idle timeout",
+			err: failure(KindTimeout, "download stopped",
+				errors.Join(ErrTransferIdleTimeout, context.Canceled, syscall.ENOSPC)),
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {

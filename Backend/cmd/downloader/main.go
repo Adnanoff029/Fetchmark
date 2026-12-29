@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,12 +16,15 @@ import (
 
 	"github.com/Adnanoff029/Downloader/internal/api"
 	"github.com/Adnanoff029/Downloader/internal/config"
+	"github.com/Adnanoff029/Downloader/internal/download"
 	"github.com/Adnanoff029/Downloader/internal/manager"
 	"github.com/Adnanoff029/Downloader/internal/store"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	// The HTTP transport can log raw response bytes through the standard logger.
+	log.SetOutput(httpDiagnostics{logger, "HTTP client diagnostic"})
 	cfg, err := config.Load(os.Args[1:], os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return
@@ -38,20 +42,52 @@ func main() {
 	}
 }
 
+// net/http diagnostics can include raw request or response data. Keep the
+// source of the diagnostic without copying the untrusted text into the log.
+type httpDiagnostics struct {
+	logger  *slog.Logger
+	message string
+}
+
+func (d httpDiagnostics) Write(p []byte) (int, error) {
+	d.logger.Error(d.message)
+	return len(p), nil
+}
+
+func newDownloadClient(cfg config.Config) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxConnsPerHost = cfg.MaxConnsPerHost
+	limit := cfg.MaxConns
+	if limit == 0 {
+		limit = config.DefaultConfig().MaxConns
+	}
+	// Keep each slot to one socket even for dual-stack hosts.
+	dialer := &net.Dialer{
+		Timeout:       cfg.ConnectTimeout,
+		KeepAlive:     cfg.TCPKeepAlive,
+		FallbackDelay: -1,
+	}
+	if !cfg.AllowPrivateNetwork {
+		// A proxy could resolve or connect to a different address on our behalf.
+		transport.Proxy = nil
+		dialer.Control = download.CheckPublicAddress
+	}
+	transport.DialContext = (&limitedDialer{
+		slots:     make(chan struct{}, limit),
+		transport: transport,
+		dial:      dialer.DialContext,
+	}).dialContext
+	transport.TLSHandshakeTimeout = cfg.TLSHandshakeTimeout
+	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
+	return &http.Client{Transport: transport}
+}
+
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err := cfg.PrepareDirectories(); err != nil {
 		return err
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{
-		Timeout:   cfg.ConnectTimeout,
-		KeepAlive: cfg.TCPKeepAlive,
-	}).DialContext
-	transport.TLSHandshakeTimeout = cfg.TLSHandshakeTimeout
-	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
-
-	client := &http.Client{Transport: transport}
+	client := newDownloadClient(cfg)
 	defer client.CloseIdleConnections()
 
 	downloads, err := loadDownloadManager(cfg, client)
@@ -78,20 +114,27 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 		MaxHeaderBytes:    cfg.MaxHeaderBytes,
-		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
+		ErrorLog:          log.New(httpDiagnostics{logger, "HTTP server diagnostic"}, "", 0),
 	}
 	server.RegisterOnShutdown(downloads.CloseSubscriptions)
 	logger.Info("backend starting",
 		"listen", listener.Addr().String(),
 		"download_dir", cfg.DownloadDir,
 		"metadata_dir", cfg.MetadataDir,
+		"allow_private_network", cfg.AllowPrivateNetwork,
 		"max_active", cfg.MaxActive,
+		"max_queued", cfg.MaxQueued,
+		"max_conns", cfg.MaxConns,
+		"max_conns_per_host", cfg.MaxConnsPerHost,
 		"connect_timeout", cfg.ConnectTimeout.String(),
 		"tcp_keep_alive", cfg.TCPKeepAlive.String(),
 		"tls_handshake_timeout", cfg.TLSHandshakeTimeout.String(),
 		"response_header_timeout", cfg.ResponseHeaderTimeout.String(),
 		"transfer_idle_timeout", cfg.TransferIdleTimeout.String(),
 		"checkpoint_interval", cfg.CheckpointInterval.String(),
+		"max_retries", cfg.Retry.MaxRetries,
+		"retry_initial_delay", cfg.Retry.InitialDelay.String(),
+		"retry_max_delay", cfg.Retry.MaxDelay.String(),
 		"read_header_timeout", cfg.ReadHeaderTimeout.String(),
 		"max_header_bytes", cfg.MaxHeaderBytes,
 		"idle_timeout", cfg.IdleTimeout.String(),
@@ -102,7 +145,23 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 func loadDownloadManager(cfg config.Config, client *http.Client) (*manager.Manager, error) {
 	path := filepath.Join(cfg.MetadataDir, store.SnapshotFilename)
-	return manager.OpenPersistentManager(path, cfg.MaxActive, client, cfg.DownloadDir, cfg.TransferIdleTimeout, cfg.CheckpointInterval)
+	downloads, err := manager.OpenPersistentManager(path, cfg.MaxActive, client, cfg.DownloadDir, cfg.TransferIdleTimeout, cfg.CheckpointInterval)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.MaxQueued != 0 {
+		if err := downloads.ConfigureQueueLimit(cfg.MaxQueued); err != nil {
+			downloads.Shutdown()
+			return nil, err
+		}
+	}
+	if cfg.Retry != (config.RetryPolicy{}) {
+		if err := downloads.ConfigureRetries(cfg.Retry); err != nil {
+			downloads.Shutdown()
+			return nil, err
+		}
+	}
+	return downloads, nil
 }
 
 func serve(ctx context.Context, server *http.Server, listener net.Listener, cfg config.Config, logger *slog.Logger) error {

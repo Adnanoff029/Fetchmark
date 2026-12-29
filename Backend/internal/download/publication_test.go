@@ -1,6 +1,8 @@
 package download
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"os"
@@ -11,6 +13,34 @@ import (
 	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
+func TestCanceledChecksumSkipsPublication(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const partial = ".download-test.part"
+	file, err := root.OpenFile(partial, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteString("data"); err != nil {
+		t.Fatal(err)
+	}
+	digest := model.SHA256Digest(sha256.Sum256([]byte("data")))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = publishPartial(ctx, root, file, file.Close, partial, "result", 4, nil, &digest)
+	requireErrorKind(t, err, KindCanceled)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("checksum error = %v, want context.Canceled", err)
+	}
+	if _, err := root.Lstat("result"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("destination after cancellation = %v, want os.ErrNotExist", err)
+	}
+}
+
 func TestDownloadStagesPublicationBeforeLink(t *testing.T) {
 	const (
 		sourceURL   = "https://example.com/file"
@@ -20,21 +50,35 @@ func TestDownloadStagesPublicationBeforeLink(t *testing.T) {
 		validator   = `"v1"`
 	)
 	stageFailure := errors.New("could not save pending publication")
+	digest := model.SHA256Digest(sha256.Sum256([]byte(payload)))
 	for _, tc := range []struct {
 		name     string
 		resume   bool
 		stageErr error
+		checksum bool
+		corrupt  bool
 	}{
 		{name: "fresh"},
 		{name: "ranged", resume: true},
+		{name: "verified fresh", checksum: true},
+		{name: "verified ranged", resume: true, checksum: true},
+		{name: "wrong digest", checksum: true, corrupt: true},
+		{name: "corrupt saved prefix", resume: true, checksum: true, corrupt: true},
 		{name: "failed stage", stageErr: stageFailure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			finalPath := filepath.Join(dir, destination)
 			job := model.Download{SourceURL: sourceURL, Destination: destination, Status: model.StatusDownloading}
+			if tc.checksum {
+				job.ExpectedSHA256 = &digest
+			}
 			if tc.resume {
-				if err := os.WriteFile(filepath.Join(dir, partial), []byte(payload[:4]), 0o600); err != nil {
+				prefix := []byte(payload[:4])
+				if tc.corrupt {
+					prefix[0] ^= 1
+				}
+				if err := os.WriteFile(filepath.Join(dir, partial), prefix, 0o600); err != nil {
 					t.Fatal(err)
 				}
 				job.Checkpoint = &model.ResumeCheckpoint{
@@ -51,6 +95,9 @@ func TestDownloadStagesPublicationBeforeLink(t *testing.T) {
 					response.Header.Set("Content-Range", "bytes 4-7/8")
 					response.Header.Set("ETag", validator)
 					return response, nil
+				}
+				if tc.corrupt {
+					return textResponse(request, http.StatusOK, "X"+payload[1:]), nil
 				}
 				return textResponse(request, http.StatusOK, payload), nil
 			})}
@@ -71,6 +118,15 @@ func TestDownloadStagesPublicationBeforeLink(t *testing.T) {
 			}
 			err := DownloadWithStateAndCheckpoints(t.Context(), client, dir, model.NewDownloadState(job),
 				time.Second, nil, time.Second, func(model.ResumeCheckpoint) error { return nil }, nil, stage)
+			if tc.corrupt {
+				if !errors.Is(err, ErrChecksumMismatch) || IsRetryable(err) || stagedPath != "" {
+					t.Fatalf("checksum mismatch = %v, staged path = %q", err, stagedPath)
+				}
+				if _, err := os.Lstat(finalPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("destination after failed checksum = %v, want os.ErrNotExist", err)
+				}
+				return
+			}
 			if !errors.Is(err, tc.stageErr) {
 				t.Fatalf("download error = %v, want %v", err, tc.stageErr)
 			}

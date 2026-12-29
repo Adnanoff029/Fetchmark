@@ -22,14 +22,17 @@ type Snapshot struct {
 
 // JobRecord stores the information needed to restore a download.
 type JobRecord struct {
-	ID                 string             `json:"id"`
-	SourceURL          string             `json:"source_url"`
-	Destination        string             `json:"destination"`
-	Status             model.Status       `json:"status"`
-	CreatedAt          time.Time          `json:"created_at"`
-	UpdatedAt          time.Time          `json:"updated_at"`
-	Checkpoint         *CheckpointRecord  `json:"checkpoint,omitempty"`
-	PendingPublication *PublicationRecord `json:"pending_publication,omitempty"`
+	ID                 string              `json:"id"`
+	SourceURL          string              `json:"source_url"`
+	Destination        string              `json:"destination"`
+	ExpectedSHA256     *model.SHA256Digest `json:"expected_sha256,omitempty"`
+	Status             model.Status        `json:"status"`
+	CreatedAt          time.Time           `json:"created_at"`
+	UpdatedAt          time.Time           `json:"updated_at"`
+	RetryCount         int                 `json:"retry_count,omitempty"`
+	RetryAt            time.Time           `json:"retry_at,omitzero"`
+	Checkpoint         *CheckpointRecord   `json:"checkpoint,omitempty"`
+	PendingPublication *PublicationRecord  `json:"pending_publication,omitempty"`
 }
 
 // PublicationRecord identifies a verified partial that can be published after restart.

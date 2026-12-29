@@ -65,7 +65,7 @@ func TestEnqueueRegistersJobsInFIFOOrder(t *testing.T) {
 	for _, id := range ids {
 		sourceURL := "https://example.com/" + id
 		destination := id + ".bin"
-		if err := m.enqueue(id, sourceURL, destination); err != nil {
+		if err := m.enqueue(id, sourceURL, destination, nil); err != nil {
 			t.Fatalf("enqueue %q: %v", id, err)
 		}
 
@@ -90,7 +90,7 @@ func TestEnqueueRejectsDuplicateWithoutChangingQueue(t *testing.T) {
 	m := NewManager(1, nil, "", 0)
 	ids := []string{"job-a", "job-b"}
 	for _, id := range ids {
-		if err := m.enqueue(id, "https://example.com/"+id, id+".bin"); err != nil {
+		if err := m.enqueue(id, "https://example.com/"+id, id+".bin", nil); err != nil {
 			t.Fatalf("enqueue %q: %v", id, err)
 		}
 	}
@@ -268,7 +268,7 @@ func TestPauseRejectsMissingAndQueuedDownloads(t *testing.T) {
 	if err := m.Pause("missing"); !errors.Is(err, ErrDownloadNotFound) {
 		t.Fatalf("pause missing download: got %v, want ErrDownloadNotFound", err)
 	}
-	if err := m.enqueue("waiting", "https://example.com/file", "file.bin"); err != nil {
+	if err := m.enqueue("waiting", "https://example.com/file", "file.bin", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Pause("waiting"); !errors.Is(err, ErrInvalidState) {
@@ -386,7 +386,7 @@ func TestRetryStartsFreshTransferAfterFailure(t *testing.T) {
 
 func TestRetryQueuesFailedDownloadOnce(t *testing.T) {
 	m := NewManager(1, nil, "", 0)
-	if err := m.enqueue("waiting", "https://example.com/file", "file.bin"); err != nil {
+	if err := m.enqueue("waiting", "https://example.com/file", "file.bin", nil); err != nil {
 		t.Fatal(err)
 	}
 	total := int64(100)
@@ -430,7 +430,7 @@ func TestResumeRejectsMissingAndQueuedDownloads(t *testing.T) {
 	if err := m.Resume("missing"); !errors.Is(err, ErrDownloadNotFound) {
 		t.Fatalf("resume missing download: got %v, want ErrDownloadNotFound", err)
 	}
-	if err := m.enqueue("waiting", "https://example.com/file", "file.bin"); err != nil {
+	if err := m.enqueue("waiting", "https://example.com/file", "file.bin", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Resume("waiting"); !errors.Is(err, ErrInvalidState) {

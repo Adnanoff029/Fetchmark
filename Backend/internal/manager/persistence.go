@@ -175,12 +175,15 @@ func (m *Manager) snapshotLocked() store.Snapshot {
 	for _, state := range m.registry {
 		job := state.Snapshot()
 		record := store.JobRecord{
-			ID:          job.ID,
-			SourceURL:   job.SourceURL,
-			Destination: job.Destination,
-			Status:      job.Status,
-			CreatedAt:   job.CreatedAt,
-			UpdatedAt:   job.UpdatedAt,
+			ID:             job.ID,
+			SourceURL:      job.SourceURL,
+			Destination:    job.Destination,
+			ExpectedSHA256: job.ExpectedSHA256,
+			Status:         job.Status,
+			CreatedAt:      job.CreatedAt,
+			UpdatedAt:      job.UpdatedAt,
+			RetryCount:     job.RetryCount,
+			RetryAt:        job.RetryAt,
 		}
 		if job.Checkpoint != nil {
 			checkpoint := store.CheckpointRecord(*job.Checkpoint)

@@ -18,27 +18,30 @@ import (
 	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
-func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress), requestIdentity bool, onPaused func(model.ResumeCheckpoint) error, checkpoint *model.ResumeCheckpoint, options *checkpointOptions) error {
+func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string,
+	idleTimeout time.Duration, onProgress func(Progress), requestIdentity bool, onPaused func(model.ResumeCheckpoint) error,
+	checkpoint *model.ResumeCheckpoint, options *checkpointOptions, expectedSHA256 *model.SHA256Digest,
+) error {
 	if ctx == nil {
-		return failure(KindValidation, "validate context", errors.New("context is required"))
+		return failure(KindValidation, "validate context", safeDetail("context is required"))
 	}
 	if idleTimeout <= 0 {
-		return failure(KindValidation, "validate idle timeout", errors.New("transfer idle timeout must be positive"))
+		return failure(KindValidation, "validate idle timeout", safeDetail("transfer idle timeout must be positive"))
 	}
 	if options != nil && (options.interval <= 0 || options.save == nil) {
-		return failure(KindValidation, "validate checkpoint options", errors.New("checkpointing requires a positive interval and a save callback"))
+		return failure(KindValidation, "validate checkpoint options", safeDetail("checkpointing requires a positive interval and a save callback"))
 	}
 	if client == nil {
-		return failure(KindValidation, "validate client", errors.New("HTTP client is required"))
+		return failure(KindValidation, "validate client", safeDetail("HTTP client is required"))
 	}
 	if err := ValidateURL(sourceURL); err != nil {
-		return failure(KindValidation, "validate URL", err)
+		return failure(KindValidation, "validate URL", safeDetail(err.Error()))
 	}
 	if err := ValidateDestination(destination); err != nil {
-		return failure(KindValidation, "validate destination", err)
+		return failure(KindValidation, "validate destination", safeDetail(err.Error()))
 	}
 	if strings.TrimSpace(downloadDir) == "" {
-		return failure(KindValidation, "validate download directory", errors.New("download directory must not be empty"))
+		return failure(KindValidation, "validate download directory", safeDetail("download directory must not be empty"))
 	}
 	stopBeforePartial := func(ctx context.Context, op string, err error) error {
 		if onPaused != nil && errors.Is(context.Cause(ctx), ErrPauseRequested) {
@@ -129,8 +132,9 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	// Copy the client instead of changing a caller's shared redirect policy.
 	localClient := *client
 	localClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := ValidateURL(req.URL.String()); err != nil {
-			return failure(KindValidation, "invalid redirect", err)
+		target := req.URL.String()
+		if err := ValidateURL(target); err != nil {
+			return failure(KindValidation, "invalid redirect", safeDetail(err.Error()))
 		}
 		if client.CheckRedirect != nil {
 			err := client.CheckRedirect(req, via)
@@ -140,10 +144,21 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 			if err != nil {
 				return failure(KindRedirect, "follow redirect", err)
 			}
-		} else if len(via) >= 10 {
-			return failure(KindRedirect, "follow redirect", errors.New("stopped after 10 redirects"))
+			// CheckRedirect can rewrite the destination before the request is sent.
+			if req.URL == nil {
+				return failure(KindValidation, "invalid redirect", safeDetail("missing redirect URL"))
+			}
+			if rewritten := req.URL.String(); rewritten != target {
+				if err := ValidateURL(rewritten); err != nil {
+					return failure(KindValidation, "invalid redirect", safeDetail(err.Error()))
+				}
+				target = rewritten
+			}
 		}
-		effectiveURL = req.URL.String()
+		if len(via) >= 10 {
+			return failure(KindRedirect, "follow redirect", safeDetail("redirect limit reached after 10 requests"))
+		}
+		effectiveURL = target
 		if resumeFile != nil {
 			setRequestEncodingAndRange(req)
 		}
@@ -179,7 +194,7 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		expected, validationErr := validateResumeResponse(response, *checkpoint)
 		if validationErr == nil {
 			retry, err := finishResume(downloadCtx, cancel, parent, resumeFile, closeResumeFile, resumeName,
-				destination, response, *checkpoint, expected, idleTimeout, onProgress, onPaused, effectiveURL, options)
+				destination, response, *checkpoint, expected, idleTimeout, onProgress, onPaused, effectiveURL, options, expectedSHA256)
 			if !retry {
 				return err
 			}
@@ -201,11 +216,14 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		}
 	}
 	if response.StatusCode != http.StatusOK {
-		return failure(KindHTTP, "check response", &HTTPStatusError{StatusCode: response.StatusCode})
+		return failure(KindHTTP, "check response", &HTTPStatusError{
+			StatusCode: response.StatusCode,
+			RetryAfter: response.Header.Get("Retry-After"),
+		})
 	}
 
 	tempName := partialFilenamePrefix + rand.Text() + partialFilenameSuffix
-	tempFile, err := parent.OpenFile(tempName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	tempFile, err := parent.OpenFile(tempName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return failure(KindFilesystem, "create partial file", err)
 	}
@@ -215,6 +233,9 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 			parent.Remove(tempName)
 		}
 	}()
+	if err := checkDiskSpace(tempFile, response.ContentLength); err != nil {
+		return errors.Join(err, tempFile.Close())
+	}
 
 	reader := &idleReader{
 		reader:  response.Body,
@@ -275,12 +296,14 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	}
 	if copyErr != nil {
 		if closeErr := tempFile.Close(); closeErr != nil {
-			copyErr = errors.Join(copyErr, failure(KindFilesystem, "close partial file", closeErr))
+			return failure(KindFilesystem, "close partial file", errors.Join(copyErr, closeErr))
 		}
+		// Keep only a partial whose synced offset was recorded by the manager.
+		keepPartial = options != nil && options.hasCheckpoint != nil && IsRetryable(copyErr) && options.hasCheckpoint(partialPath)
 		return copyErr
 	}
 
-	keepPartial, err = publishPartial(parent, tempFile, tempFile.Close, tempName, destination, written, options)
+	keepPartial, err = publishPartial(downloadCtx, parent, tempFile, tempFile.Close, tempName, destination, written, options, expectedSHA256)
 	if err != nil {
 		return err
 	}
@@ -313,7 +336,7 @@ func Download(ctx context.Context, client *http.Client, sourceURL, downloadDir, 
 // synchronously after each write that accepts bytes. A progress update can
 // precede a transfer failure, so use the returned error to determine success.
 func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress)) error {
-	return downloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, onProgress, false, nil, nil, nil)
+	return downloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, onProgress, false, nil, nil, nil, nil)
 }
 
 // ValidateURL checks the syntax of an HTTP or HTTPS download URL.

@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Adnanoff029/Downloader/internal/config"
 	"github.com/Adnanoff029/Downloader/internal/download"
 	"github.com/Adnanoff029/Downloader/internal/fsstate"
 	"github.com/Adnanoff029/Downloader/internal/model"
@@ -27,10 +29,15 @@ type Manager struct {
 	publications        map[string]model.PendingPublication
 	queue               []string
 	maxActive           int
+	maxQueued           int
 	client              *http.Client
 	downloadDir         string
 	idleTimeout         time.Duration
 	checkpointInterval  time.Duration
+	retryPolicy         config.RetryPolicy
+	retryTimers         map[string]*time.Timer
+	readyRetries        []string
+	restoredRetries     []string
 	activeCancels       map[string]context.CancelCauseFunc
 	closed              bool
 	wg                  sync.WaitGroup
@@ -40,28 +47,48 @@ type Manager struct {
 
 // NewManager uses a positive active limit and a configured transfer client.
 func NewManager(maxActive int, client *http.Client, downloadDir string, idleTimeout time.Duration) *Manager {
+	defaults := config.DefaultConfig()
 	return &Manager{
 		registry:      make(map[string]*model.DownloadState),
 		publications:  make(map[string]model.PendingPublication),
 		maxActive:     maxActive,
+		maxQueued:     defaults.MaxQueued,
 		client:        client,
 		downloadDir:   downloadDir,
 		idleTimeout:   idleTimeout,
+		retryPolicy:   defaults.Retry,
+		retryTimers:   make(map[string]*time.Timer),
 		activeCancels: make(map[string]context.CancelCauseFunc),
 		subscribers:   make(map[chan Event]struct{}),
 		closed:        false,
 	}
 }
 
+// ConfigureQueueLimit sets the maximum number of jobs waiting in the FIFO.
+func (m *Manager) ConfigureQueueLimit(maxQueued int) error {
+	if maxQueued < 1 {
+		return errors.New("queue limit must be at least 1")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxQueued = maxQueued
+	return nil
+}
+
 func (m *Manager) Enqueue(id, sourceURL, destination string) error {
-	if err := m.enqueue(id, sourceURL, destination); err != nil {
+	return m.EnqueueWithSHA256(id, sourceURL, destination, nil)
+}
+
+// EnqueueWithSHA256 verifies the entire file against expected before publication when supplied.
+func (m *Manager) EnqueueWithSHA256(id, sourceURL, destination string, expected *model.SHA256Digest) error {
+	if err := m.enqueue(id, sourceURL, destination, expected); err != nil {
 		return err
 	}
 	m.startAvailable()
 	return nil
 }
 
-func (m *Manager) enqueue(id, sourceURL, destination string) error {
+func (m *Manager) enqueue(id, sourceURL, destination string, expected *model.SHA256Digest) error {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
@@ -72,12 +99,16 @@ func (m *Manager) enqueue(id, sourceURL, destination string) error {
 	if _, exists := m.registry[id]; exists {
 		return fmt.Errorf("download %q already exists", id)
 	}
+	if len(m.queue) >= m.maxQueued {
+		return ErrQueueFull
+	}
 	now := time.Now()
 	m.registry[id] = model.NewDownloadState(
 		model.Download{
 			ID:              id,
 			SourceURL:       sourceURL,
 			Destination:     destination,
+			ExpectedSHA256:  expected,
 			Status:          model.StatusQueued,
 			DownloadedBytes: 0,
 			CreatedAt:       now,
@@ -119,7 +150,7 @@ func (m *Manager) StartQueued() error {
 	}
 }
 
-// Cancel removes a queued or paused job or asks its active worker to stop.
+// Cancel removes a queued, paused or retrying job or asks its active worker to stop.
 func (m *Manager) Cancel(id string) error {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
@@ -147,7 +178,7 @@ func (m *Manager) Cancel(id string) error {
 		m.mu.Unlock()
 		return nil
 	}
-	if job.Status != model.StatusQueued && job.Status != model.StatusPaused {
+	if job.Status != model.StatusQueued && job.Status != model.StatusPaused && job.Status != model.StatusRetryWait {
 		m.mu.Unlock()
 		return fmt.Errorf("cannot cancel download %q in status %q: %w", id, job.Status, ErrInvalidState)
 	}
@@ -168,7 +199,11 @@ func (m *Manager) Cancel(id string) error {
 		m.mu.Unlock()
 		return saveErr
 	}
+	m.stopRetryLocked(id)
 	m.publishStatus(id, model.StatusCanceled)
+	if index >= 0 {
+		m.admitReadyRetriesLocked()
+	}
 	m.mu.Unlock()
 	if saveErr != nil {
 		return saveErr
@@ -223,14 +258,22 @@ func (m *Manager) run(ctx context.Context, state *model.DownloadState) {
 		}
 	}
 
-	job := state.Snapshot()
-	paused := errors.Is(err, download.ErrPauseRequested) && job.Status == model.StatusPaused
 	m.lifecycleMu.Lock()
 	m.mu.Lock()
+	job := state.Snapshot()
+	paused := errors.Is(err, download.ErrPauseRequested) && job.Status == model.StatusPaused
 	var transitionErr error
 	publication, staged := m.publications[id]
 	if !paused {
-		transitionErr = state.TransitionTo(status)
+		if status == model.StatusFailed && !staged && !m.closed && ctx.Err() == nil &&
+			job.RetryCount < m.retryPolicy.MaxRetries && download.IsRetryable(err) {
+			status = model.StatusRetryWait
+			now := time.Now()
+			delay := retryDelay(err, job.RetryCount+1, m.retryPolicy, now)
+			transitionErr = state.ScheduleRetry(now.Add(delay))
+		} else {
+			transitionErr = state.TransitionTo(status)
+		}
 		if transitionErr == nil && status == model.StatusCompleted {
 			delete(m.publications, id)
 		}
@@ -238,11 +281,18 @@ func (m *Manager) run(ctx context.Context, state *model.DownloadState) {
 	cancel := m.activeCancels[id]
 	delete(m.activeCancels, id)
 	saveErr := m.saveLocked()
+	if status == model.StatusRetryWait && transitionErr == nil {
+		if saveErr == nil {
+			m.armRetryLocked(state.Snapshot())
+		} else {
+			// A failed write cannot safely authorize another transfer.
+			pauseRetry(state)
+		}
+	}
 	if transitionErr == nil {
 		m.publishStatus(id, state.Snapshot().Status)
 	}
 	m.mu.Unlock()
-	m.lifecycleMu.Unlock()
 	cancel(nil)
 	if transitionErr != nil {
 		slog.Error("could not record download outcome", "error", transitionErr)
@@ -250,12 +300,17 @@ func (m *Manager) run(ctx context.Context, state *model.DownloadState) {
 	if saveErr != nil {
 		slog.Error("could not persist download outcome", "download", id, "error", saveErr)
 	}
-	if !paused {
+	if !paused && status != model.StatusRetryWait {
 		m.cleanupFinishedTransfer(startingJob, status, publication, staged, transitionErr == nil && saveErr == nil)
+		if !staged && transitionErr == nil && saveErr == nil && job.Checkpoint != nil &&
+			(startingJob.Checkpoint == nil || startingJob.Checkpoint.PartialPath != job.Checkpoint.PartialPath) {
+			m.discardRetainedPartial(job)
+		}
 	} else if saveErr == nil && startingJob.Checkpoint != nil &&
 		(job.Checkpoint == nil || startingJob.Checkpoint.PartialPath != job.Checkpoint.PartialPath) {
 		m.discardRetainedPartial(startingJob)
 	}
+	m.lifecycleMu.Unlock()
 	m.startAvailable()
 }
 
@@ -265,7 +320,13 @@ func (m *Manager) claimNext() (context.Context, *model.DownloadState, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if len(m.queue) == 0 || len(m.activeCancels) >= m.maxActive || m.closed {
+	if m.closed {
+		return nil, nil, nil
+	}
+	if err := m.restoreRetriesLocked(); err != nil {
+		return nil, nil, err
+	}
+	if len(m.queue) == 0 || len(m.activeCancels) >= m.maxActive {
 		return nil, nil, nil
 	}
 
@@ -293,6 +354,7 @@ func (m *Manager) claimNext() (context.Context, *model.DownloadState, error) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	m.activeCancels[id] = cancel
 	m.publishStatus(id, model.StatusDownloading)
+	m.admitReadyRetriesLocked()
 
 	return ctx, state, nil
 }
@@ -303,6 +365,18 @@ func (m *Manager) Shutdown() {
 	m.lifecycleMu.Lock()
 	m.mu.Lock()
 	m.closed = true
+	waiting := slices.AppendSeq(m.readyRetries, maps.Keys(m.retryTimers))
+	m.readyRetries = nil
+	for _, id := range waiting {
+		m.stopRetryLocked(id)
+		if m.snapshotPath == "" {
+			if err := m.registry[id].TransitionTo(model.StatusCanceled); err != nil {
+				slog.Error("could not cancel waiting retry", "download", id, "error", err)
+			} else {
+				m.publishStatus(id, model.StatusCanceled)
+			}
+		}
+	}
 
 	for id, cancel := range m.activeCancels {
 		if m.snapshotPath == "" {
@@ -336,7 +410,7 @@ func (m *Manager) Shutdown() {
 	}
 }
 
-// Pause asks a running worker to checkpoint its transfer and release its slot.
+// Pause interrupts a retry wait or asks a worker to checkpoint its transfer.
 func (m *Manager) Pause(id string) error {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
@@ -351,7 +425,11 @@ func (m *Manager) Pause(id string) error {
 	}
 	cancel := m.activeCancels[id]
 	if cancel == nil {
-		return fmt.Errorf("cannot pause download %q in status %q: %w", id, state.Snapshot().Status, ErrInvalidState)
+		job := state.Snapshot()
+		if job.Status != model.StatusRetryWait {
+			return fmt.Errorf("cannot pause download %q in status %q: %w", id, job.Status, ErrInvalidState)
+		}
+		return m.pauseWaitingJobLocked(state, job)
 	}
 	err := state.TransitionTo(model.StatusPausing)
 	if err != nil {
@@ -385,6 +463,10 @@ func (m *Manager) requeue(id string, expected model.Status) error {
 	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.requeueLocked(id, expected)
+}
+
+func (m *Manager) requeueLocked(id string, expected model.Status) error {
 	if m.closed {
 		return ErrManagerClosed
 	}
@@ -401,6 +483,9 @@ func (m *Manager) requeue(id string, expected model.Status) error {
 	}
 	if _, pending := m.publications[id]; pending {
 		return fmt.Errorf("cannot requeue download %q with a pending publication: %w", id, ErrInvalidState)
+	}
+	if len(m.queue) >= m.maxQueued {
+		return ErrQueueFull
 	}
 	if err := state.TransitionTo(model.StatusQueued); err != nil {
 		return fmt.Errorf("cannot requeue download %q: %w: %w", id, ErrInvalidState, err)

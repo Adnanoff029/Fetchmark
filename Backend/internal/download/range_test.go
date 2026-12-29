@@ -50,7 +50,15 @@ func TestAppendResumeBody(t *testing.T) {
 				rollbackCalls++
 				return file.Truncate(offset)
 			}
-			_, err = appendResumeBody(t.Context(), file, body, offset, expected, nil, nil, rollback)
+			var readSizes []int
+			reader := readFunc(func(p []byte) (int, error) {
+				readSizes = append(readSizes, len(p))
+				return body.Read(p)
+			})
+			_, err = appendResumeBody(t.Context(), file, reader, offset, expected, nil, nil, rollback)
+			if len(test.body) >= expected && (len(readSizes) != 2 || readSizes[1] != 1) {
+				t.Errorf("read sizes = %v, want a single extra byte after the expected body", readSizes)
+			}
 			if (err != nil) != test.wantErr {
 				t.Fatalf("appendResumeBody error = %v, want error: %t", err, test.wantErr)
 			}

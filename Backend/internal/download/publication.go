@@ -1,6 +1,7 @@
 package download
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -12,14 +13,19 @@ import (
 
 // publishPartial keeps the partial name once its publication has been staged,
 // even if creating the final link fails.
-func publishPartial(parent *os.Root, file *os.File, closeFile func() error, name, destination string, size int64, options *checkpointOptions) (bool, error) {
+func publishPartial(ctx context.Context, parent *os.Root, file *os.File, closeFile func() error, name, destination string, size int64,
+	options *checkpointOptions, expectedSHA256 *model.SHA256Digest,
+) (bool, error) {
 	opened, statErr := file.Stat()
 	current, pathErr := parent.Lstat(name)
 	if statErr != nil || pathErr != nil {
 		return false, failure(KindFilesystem, "inspect finished partial", errors.Join(statErr, pathErr, closeFile()))
 	}
 	if !os.SameFile(opened, current) || opened.Size() != size {
-		return false, failure(KindFilesystem, "verify finished partial", errors.Join(errors.New("finished partial changed"), closeFile()))
+		return false, failure(KindFilesystem, "verify finished partial", errors.Join(safeDetail("finished partial changed"), closeFile()))
+	}
+	if err := verifySHA256(ctx, file, size, expectedSHA256); err != nil {
+		return false, errors.Join(err, closeFile())
 	}
 
 	stage := options != nil && options.stagePublication != nil
@@ -43,7 +49,7 @@ func publishPartial(parent *os.Root, file *os.File, closeFile func() error, name
 			return true, failure(KindFilesystem, "inspect staged partial", err)
 		}
 		if !os.SameFile(opened, current) || current.Size() != size {
-			return true, failure(KindFilesystem, "verify staged partial", errors.New("staged partial changed"))
+			return true, failure(KindFilesystem, "verify staged partial", safeDetail("staged partial changed"))
 		}
 	}
 	if err := parent.Link(name, filepath.Base(destination)); err != nil {
@@ -59,7 +65,7 @@ func publishPartial(parent *os.Root, file *os.File, closeFile func() error, name
 
 // RecoverPublication publishes a staged partial or verifies that it was
 // already published. The caller can save completion before removing its name.
-func RecoverPublication(root *os.Root, destination string, publication model.PendingPublication) error {
+func RecoverPublication(root *os.Root, destination string, publication model.PendingPublication, expectedSHA256 *model.SHA256Digest) error {
 	parent, name, err := openPublicationParent(root, destination, publication)
 	if err != nil {
 		return err
@@ -69,6 +75,15 @@ func RecoverPublication(root *os.Root, destination string, publication model.Pen
 	linked, err := inspectPublication(parent, name, finalName, publication.Size)
 	if err != nil {
 		return err
+	}
+	if expectedSHA256 != nil {
+		file, err := parent.Open(name)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(verifySHA256(context.Background(), file, publication.Size, expectedSHA256), file.Close()); err != nil {
+			return err
+		}
 	}
 	if !linked {
 		if err := parent.Link(name, finalName); err != nil && !errors.Is(err, os.ErrExist) {

@@ -14,10 +14,21 @@ import (
 )
 
 var (
-	kernel32   = syscall.NewLazyDLL("kernel32.dll")
-	lockFileEx = kernel32.NewProc("LockFileEx")
-	moveFileEx = kernel32.NewProc("MoveFileExW")
+	kernel32           = syscall.NewLazyDLL("kernel32.dll")
+	lockFileEx         = kernel32.NewProc("LockFileEx")
+	moveFileEx         = kernel32.NewProc("MoveFileExW")
+	getDiskFreeSpaceEx = kernel32.NewProc("GetDiskFreeSpaceExW")
 )
+
+func AvailableBytes(file *os.File) (uint64, bool) {
+	dir, err := longPath(filepath.Dir(file.Name()))
+	if err != nil {
+		return 0, false
+	}
+	var available uint64
+	ok, _, _ := getDiskFreeSpaceEx.Call(uintptr(unsafe.Pointer(dir)), uintptr(unsafe.Pointer(&available)), 0, 0)
+	return available, ok != 0
+}
 
 func lockDirectory(path string, exclusive bool) (io.Closer, error) {
 	dir, err := os.Open(path)

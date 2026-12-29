@@ -1,6 +1,6 @@
 # Go Download Manager — Backend Development Roadmap
 
-Milestones 0–6 are complete. The engine streams downloads to disk and reports synchronized progress. The manager schedules jobs in FIFO order, limits concurrent transfers, supports cancellation and pause/resume, and persists jobs for restart recovery. Clients can control downloads, remove finished records, and stream progress and lifecycle events through the authenticated loopback API.
+Milestones 0–7 are complete. The engine streams downloads to disk and reports synchronized progress. The manager schedules jobs in FIFO order, limits concurrent transfers, supports cancellation and pause/resume, and persists jobs for restart recovery. Clients can control downloads, remove finished records, and stream progress and lifecycle events through the authenticated loopback API.
 
 The goal is a reliable local download manager that a separate frontend can control. Build correctness and recovery first, then improve throughput and add advanced features.
 
@@ -10,7 +10,7 @@ The goal is a reliable local download manager that a separate frontend can contr
 
 **Working style:** the user is learning Go and generally wants to write the code themselves. Explain one manageable next step, review their changes, and help interpret errors. Implement changes directly when the user explicitly asks to do so.
 
-**Immediate next step.** Start Milestone 7 by defining which transfer errors and HTTP responses qualify for automatic retry.
+**Immediate next step.** For optional Milestone 8, define when a server supports safe parallel range downloads.
 
 Important context to preserve:
 
@@ -27,7 +27,7 @@ Important context to preserve:
 
 Suggested opening message for the next chat:
 
-> Read Backend/README.md and inspect the current code. Authenticated job control and SSE are wired. Guide me through classifying retryable failures for automatic retries.
+> Read Backend/README.md and inspect the current code. Milestone 7 is complete. Guide me through checking whether a download is eligible for parallel ranges.
 
 ## Current progress and next session
 
@@ -68,7 +68,17 @@ Suggested opening message for the next chat:
 - [x] Add a manager operation and API endpoint to retry a failed job.
 - [x] Add a manager operation and API endpoint to remove an inactive job record.
 - [x] Stream progress and lifecycle events through the authenticated SSE endpoint.
-- [ ] **Next.** Classify retryable failures for automatic retries.
+- [x] Classify retryable failures and schedule bounded retries with jitter and `Retry-After`.
+- [x] Persist retry counts and deadlines, resume saved partials, and interrupt retry waits on pause, cancel, or shutdown.
+- [x] Limit outbound HTTP connections per host and test that a third HTTP/1.1 request waits for a free connection.
+- [x] Limit the number of queued jobs and return HTTP 503 when the queue is full.
+- [x] Check available disk space for known-size transfers and handle disk-full write failures.
+- [x] Limit total outbound connections across hosts and test idle connection reuse under pressure.
+- [x] Limit transfer reads to 32 KiB and use a one-byte probe to detect oversized resume responses.
+- [x] Verify an optional expected SHA-256 digest before publication and during recovery.
+- [x] Keep request credentials out of errors, logs, and frontend events and restrict access to snapshots.
+- [x] Limit redirect chains to 10 requests, validate rewritten targets, and configure private-network access.
+- [ ] **Next.** Define eligibility for optional parallel range downloads.
 
 The transfer timeout is distinct from the server's keep-alive timeout. Each response body read has a timer; a blocked read cancels the download's child context with `ErrTransferIdleTimeout`. The parent context remains active. The timer runs while waiting on the network reader, not while writing the received bytes to disk.
 
@@ -102,9 +112,16 @@ Configuration uses command-line flags; run `go run ./cmd/downloader -help` for a
 | --- | --- | --- |
 | `-listen` | `127.0.0.1:8080` | Loopback IP and port; `[::1]:8080` also works |
 | `-frontend-origin` | Empty | Exact allowed browser origin, including scheme and port if present |
+| `-allow-private-network` | `true` | Allow localhost and private-network downloads. Set to `false` for direct public-only connections. |
 | `-download-dir` | `./downloads` | Download output directory |
 | `-metadata-dir` | `./.downloader` | Backend metadata directory |
 | `-max-active` | `3` | Maximum number of active downloads |
+| `-max-queued` | `100` | Maximum number of jobs waiting in the FIFO queue |
+| `-max-conns` | `8` | Maximum outbound HTTP connections across all hosts, including connections being opened, in use, or idle |
+| `-max-conns-per-host` | `2` | Maximum outbound HTTP connections per host, including connections being opened, in use, or idle |
+| `-max-retries` | `3` | Automatic retries per download. Use `0` to disable them. |
+| `-retry-initial-delay` | `1s` | Initial backoff before jitter |
+| `-retry-max-delay` | `30s` | Maximum delay, including `Retry-After`. Must be at least the initial delay. |
 | `-connect-timeout` | `10s` | Outbound connection timeout |
 | `-tcp-keep-alive` | `30s` | Outbound TCP keep-alive interval |
 | `-tls-handshake-timeout` | `10s` | Outbound TLS timeout |
@@ -116,7 +133,7 @@ Configuration uses command-line flags; run `go run ./cmd/downloader -help` for a
 | `-idle-timeout` | `1m` | Incoming keep-alive idle timeout |
 | `-shutdown-timeout` | `10s` | Maximum time to drain active HTTP requests |
 
-Relative paths resolve from the process working directory. Startup creates missing data directories with private permissions and checks writability; it preserves permissions on existing directories. The two directories must be different. Timeouts, intervals, and limits must be positive. Public listen addresses and hostnames are rejected; use an explicit loopback IP. Port `0` chooses an available port, reported in the startup log.
+Relative paths resolve from the process working directory. Startup creates missing data directories with private permissions and checks writability. It preserves permissions on existing directories. The two directories must be different. Timeouts, intervals, and limits must be positive, except that `-max-retries` accepts zero. Public listen addresses and hostnames are rejected. Use an explicit loopback IP. Port `0` chooses an available port, reported in the startup log.
 
 Example with custom settings:
 
@@ -143,6 +160,8 @@ curl -i -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
 ```
 
 Send one JSON object with `source_url` and `destination`. The source must use HTTP or HTTPS, and the destination must be a valid path relative to the configured download directory. Parent directories must already exist for the transfer to succeed. The API checks the URL and path syntax before enqueueing. It limits the body to 16 KiB and rejects unknown fields.
+
+Optionally include `expected_sha256` as a string of 64 hexadecimal characters from a trusted source. Uppercase and lowercase digits are accepted. Omit the field to skip verification. An invalid value returns `400 Bad Request` before the job enters the queue. A valid digest is checked after the transfer, so a mismatch appears as a `failed` job when you fetch the snapshot.
 
 A successful response returns `201 Created` with the current job snapshot. The worker may have started by the time the response arrives. Browser clients can read the `Location` response header when using the configured origin.
 
@@ -180,14 +199,14 @@ The list returns `200 OK` with a JSON array of snapshots, newest first. Jobs wit
 
 For the next page, keep the same filter and limit and increase the offset by the number of jobs returned. Each request reads the current jobs, so new jobs or status changes can shift page boundaries.
 
-Request a pause while a job is downloading.
+Request a pause while a job is downloading or waiting to retry.
 
 ```sh
 curl -i -X POST -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
   http://127.0.0.1:8080/api/v1/downloads/JOB_ID/pause
 ```
 
-An accepted request returns `202 Accepted` with an empty body and a `Location` header pointing to `/api/v1/downloads/JOB_ID`. Fetch that path to check the outcome. The worker saves its checkpoint asynchronously. Repeating the request while the job is `pausing` or `paused` returns `409 Conflict`.
+An accepted request returns `202 Accepted` with an empty body and a `Location` header pointing to `/api/v1/downloads/JOB_ID`. Fetch that path to check the outcome. An active worker saves its checkpoint asynchronously. A job in `retry_wait` moves directly to `paused`. Repeating the request while the job is `pausing` or `paused` returns `409 Conflict`.
 
 Resume a paused job after its worker has released the slot.
 
@@ -198,7 +217,7 @@ curl -i -X POST -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
 
 The manager places the job at the end of the FIFO queue and starts it when a slot is available. The response is `202 Accepted` with an empty body and a `Location` header for checking the job. Repeating the request while the job is queued or downloading returns `409 Conflict`.
 
-Cancel a queued, downloading, or paused job.
+Cancel a queued, downloading, paused, or retrying job.
 
 ```sh
 curl -i -X POST -H "Authorization: Bearer $DOWNLOADER_API_TOKEN" \
@@ -232,6 +251,7 @@ Application errors use `{"error":{"code":"...","message":"..."}}`.
 | `400` | `invalid_json` | The body is malformed, contains an unknown field or wrong field type, or fails the single-object requirement |
 | `400` | `invalid_url` | The source URL is missing or invalid |
 | `400` | `invalid_destination` | The destination is missing or fails the filename policy |
+| `400` | `invalid_sha256` | The supplied `expected_sha256` is not a string of 64 hexadecimal characters |
 | `400` | `invalid_query` | The list query string is malformed |
 | `400` | `invalid_status` | The status is unknown or repeated |
 | `400` | `invalid_limit` | The limit is repeated or outside the integer range 1–100 |
@@ -248,6 +268,7 @@ Application errors use `{"error":{"code":"...","message":"..."}}`.
 | `500` | `download_cancel_failed` | The manager could not process the cancellation or clean up a retained partial file |
 | `500` | `download_retry_failed` | The manager could not process the retry request |
 | `500` | `download_delete_failed` | The manager could not remove the job record or confirm that the snapshot was saved |
+| `503` | `queue_full` | The FIFO is full when a client submits, resumes, or retries a job |
 
 ### Progress and lifecycle events
 
@@ -292,6 +313,8 @@ The stream carries live events only. After connecting or reconnecting, fetch `GE
 ### Restart and recovery
 
 Restart with the same `-metadata-dir` and `-download-dir` so the backend can find both the snapshot and the partial files it references. The default snapshot is `./.downloader/jobs.json`. A missing snapshot starts an empty manager. Restored queued jobs start after the listener binds. Transfers interrupted before finalization return as paused.
+
+The snapshot contains the full source and resume URLs, including query parameters. The store requires a regular file with a single link. On Unix it creates snapshots with mode `0600` and removes group and other permissions from older snapshots before loading them. On Windows it applies a protected access list for the current user. If the store cannot restrict access, it returns an error before reading or writing the contents.
 
 | Startup message | What it means |
 | --- | --- |
@@ -373,7 +396,7 @@ The current engine in `internal/download` uses this signature:
 err := download.Download(ctx, client, sourceURL, cfg.DownloadDir, "files/report.pdf", cfg.TransferIdleTimeout)
 ```
 
-The destination is relative to the configured download directory; that directory and any parent subdirectories must already exist. Absolute paths and paths escaping the directory are rejected. File operations use `os.Root` to prevent symlink traversal outside the directory, and publication never replaces an existing destination. HTTP/HTTPS URL validation also applies to redirects, preserving the supplied client's redirect policy or the default ten-request limit.
+The destination is relative to the configured download directory; that directory and any parent subdirectories must already exist. Absolute paths and paths escaping the directory are rejected. File operations use `os.Root` to prevent symlink traversal outside the directory, and publication never replaces an existing destination. Each HTTP redirect chain allows up to ten requests, including the initial request. A supplied redirect policy may stop the chain earlier.
 
 Destination validation lives in `internal/download/destination.go` and runs before opening directories or sending requests. It applies these rules on every supported desktop OS:
 
@@ -393,7 +416,7 @@ Reserved basenames cannot be disguised with spaces before an extension, such as 
 
 Validation rejects invalid input instead of silently sanitizing, cleaning, or renaming it. The caller still supplies the filename; deriving it from the URL or `Content-Disposition` is not implemented. Filesystem-specific path-length limits and existing name collisions are handled by the filesystem operations. `os.Root` remains necessary because filename validation alone does not protect against symlinks.
 
-The engine streams through `io.Copy` into an exclusively created partial file and checks copy errors, close errors, and the expected length before publication. A hard link publishes the completed file without replacing an existing name; filesystems without hard-link support return an error. Deferred cleanup removes the temporary filename unless an explicit pause retains it with a checkpoint.
+The engine streams through `io.CopyBuffer` into an exclusively created partial file and checks copy errors, close errors, and the expected length before publication. A hard link publishes the completed file without replacing an existing name. Filesystems without hard-link support return an error. A pause or a retryable failure with a saved checkpoint can retain the partial for resumption.
 
 Cancellation flows from the caller's context to a per-download child context. The HTTP request uses that child; the idle reader can cancel it with a specific cause while leaving the caller's context active. The engine reads `context.Cause(downloadCtx)` after copying and closing the partial file, so the timeout cause remains discoverable:
 
@@ -420,7 +443,7 @@ Active-request cancellation, 64 MiB output size, unknown-length responses, non-2
 
 | Kind | Meaning |
 | --- | --- |
-| `KindValidation` | Invalid URL, destination, timeout, or required argument; also an invalid redirect URL |
+| `KindValidation` | Invalid URL, destination, timeout, or required argument, including a rejected redirect target or non-public address in public-only mode |
 | `KindHTTP` | A response status other than `200 OK`; inspect `*download.HTTPStatusError` for `StatusCode` |
 | `KindNetwork` | Request transport or response body read failure |
 | `KindFilesystem` | Opening directories, creating/writing/closing a partial file, or publishing failed |
@@ -452,7 +475,7 @@ if errors.As(err, &transferErr) {
 
 `*url.Error`, `net.Error`, `*os.PathError`, and sentinel causes such as `os.ErrExist` remain discoverable. Completed copies with a size mismatch expose `*download.SizeMismatchError` with `Expected` and `Received`; shorter bodies also match `io.ErrUnexpectedEOF`. Cancellation preserves custom causes and the standard context error. An idle timeout can consequently also match `context.Canceled`; inspect `KindTimeout` or `ErrTransferIdleTimeout` first when distinguishing it from user cancellation.
 
-Source reads and destination writes are classified separately around `io.Copy`. If copying and closing both fail, both errors are preserved with `errors.Join`; the copy/cancellation error appears first. If the request context is canceled during transfer, its cancellation/timeout category takes precedence while retaining the transfer error. A custom redirect policy's `http.ErrUseLastResponse` is passed through unchanged, allowing the engine to inspect the returned response status.
+Source reads and destination writes are classified separately around `io.CopyBuffer`. If copying and closing both fail, `errors.Join` preserves both errors with the copy or cancellation error first. If the request context is canceled during transfer, its cancellation/timeout category takes precedence while retaining the transfer error. A custom redirect policy's `http.ErrUseLastResponse` is passed through unchanged, allowing the engine to inspect the returned response status.
 
 - Accept a source URL, destination, and `context.Context`.
 - Allow only HTTP and HTTPS URLs with a valid host.
@@ -476,12 +499,13 @@ Treat URL paths and `Content-Disposition` filenames as untrusted suggestions. St
 - `download.DownloadWithProgress` reports response size and cumulative bytes written. `download.DownloadWithState` stores those updates and optionally publishes snapshots immediately before copying, at most once per 250 ms during copying, and once after the transfer ends. Use the returned error to determine the transfer outcome.
 - Published snapshots report speed over a five-second sample window. Percentage requires a known positive total. ETA also requires a positive available speed and a downloaded count no greater than the total.
 
-The model permits these lifecycle transitions. The manager currently uses explicit retry from `failed`. Automatic retry through `retry_wait` is planned for Milestone 7.
+The manager uses `retry_wait` for automatic retries and accepts explicit retries from `failed`.
 
 ```text
 queued -> downloading -> completed
                     -> pausing -> paused -> queued
                     -> retry_wait -> queued
+                                  -> paused -> queued
                     -> failed
 pausing -> completed / failed (transfer finishes during pause)
 queued / downloading / pausing / paused / retry_wait / failed -> canceled
@@ -570,19 +594,35 @@ The server binds to loopback and requires a session token for job control and ev
 
 **Verified:** a live download produced `queued → downloading → progress → progress → completed` and the server shut down cleanly with the stream open. The number of progress messages varies with transfer duration. Tests cover authentication, origin checks, state conflicts, event formatting, and slow subscribers.
 
-## 10. Milestone 7 — Retries, integrity, and resource limits
+## 10. Milestone 7 — Retries, integrity, and resource limits (complete)
 
-**Next step.** Define a retry policy for `download.Error` using its `Kind` and wrapped causes. For HTTP failures, inspect `download.HTTPStatusError.StatusCode` with `errors.As`. Start with table-driven tests for transient failures, permanent failures, and cancellation before adding timers or changing the queue. [Transfer error types](internal/download/errors.go)
+The [retry classifier](internal/download/retry.go) accepts stalled transfers, connection resets, temporary DNS failures, and HTTP 408, 429, 500, 502, 503, and 504. When the retry limit is reached, the job becomes `failed`. An explicit retry resets the count and starts from byte zero.
 
-- Retry transient transport failures and selected server responses with bounded exponential backoff and jitter.
-- Honor valid `Retry-After` values within configured limits. Do not automatically retry permanent input, permission, or disk-space errors.
-- Persist retry metadata when retry scheduling is implemented.
-- Reuse safe resume rules for retries and make backoff interruptible by pause/cancel/shutdown.
-- Add total and per-host connection limits, queue limits, buffer limits, and an idle-transfer timeout.
-- Handle unavailable disk-space information and out-of-space write failures. A free-space precheck cannot guarantee success.
-- Optionally accept an expected SHA-256 digest from a trusted source and verify the finished file before publishing it. A locally computed checksum alone does not prove authenticity.
-- Redact URL query secrets, authorization headers, and cookies from logs, errors, and frontend events. Protect persisted URLs with restrictive file permissions.
-- Revalidate redirect targets and enforce a redirect limit. For a local desktop app, explicitly decide whether private-network downloads are allowed; a remotely accessible service needs strict destination restrictions and network-level protections against SSRF.
+The [manager](internal/manager/retry.go) doubles the backoff after each retry up to the configured cap. It chooses a random delay between half and all of that backoff. A valid `Retry-After` in seconds or as an HTTP date can extend the delay up to the same cap.
+
+Jobs in `retry_wait` release their transfer slot. The manager saves the retry count and deadline in `jobs.json` and appends the job to the FIFO queue when the delay expires. A retry uses the existing resume checks when a saved partial is available. Pause and cancel stop the timer. Shutdown stops timers and preserves the deadlines for restart. If a saved retry exceeds the new limit at startup, the job becomes `paused`.
+
+The manager limits active downloads across all hosts with `-max-active`. The shared HTTP transport applies `-max-conns-per-host` independently. With the default limit of two, a third HTTP/1.1 request to the same host waits for a connection. HTTP/2 can carry multiple requests over one connection.
+
+The shared client reserves one of `-max-conns` slots before each dial and releases it on dial failure or connection close. Idle connections count toward the limit. When all slots are occupied, the client closes idle connections and waits for a free slot. The dialer tries IPv4 and IPv6 addresses sequentially so one slot covers at most one socket.
+
+The `-max-queued` limit counts jobs in `queued`. A full queue rejects submissions, resumes, and manual retries with HTTP 503 and code `queue_full`. The manager preserves the existing jobs and their progress. Starting or canceling a queued job frees a slot. Automatic retries whose deadlines have passed stay in `retry_wait` until a slot opens, then join the tail of the FIFO in order of timer expiration.
+
+If a restart lowers the limit below the saved queue length, the manager keeps the saved order and accepts new jobs once the queue falls below the limit.
+
+For a known response size, the engine checks space available to the caller on the destination filesystem before reading the body. A fresh transfer checks the full length. A validated resume checks the remaining range. If the estimate is too small, the engine returns a filesystem error wrapping `ENOSPC`. It removes a newly created partial and preserves the saved resume offset.
+
+The check uses [fstatfs](https://man7.org/linux/man-pages/man2/statfs.2.html) on Linux and macOS and [GetDiskFreeSpaceExW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskfreespaceexw) on Windows. Unknown response lengths and unavailable estimates allow the transfer to proceed. Space can change during a transfer, so the engine also checks write, sync, and close errors. Disk-full failures stop automatic retries.
+
+Each fresh or resumed transfer copies the response body with its own 32 KiB buffer. With the default `-max-active 3`, three simultaneous body copies use 96 KiB of copy buffers. After a range copy, a separate one-byte probe checks for data beyond the declared range. The HTTP client, timers, and other allocations use additional memory.
+
+The manager stores `expected_sha256` in `jobs.json` when supplied. The engine hashes the entire partial with a 32 KiB buffer before staging or linking it, including bytes written before a pause. A mismatch fails the job without automatic retry. An explicit retry uses the same digest. Recovery checks the digest again before finishing a staged publication. On a recovery mismatch the manager marks the job failed and preserves the pending record and existing files.
+
+Transfer errors expose the operation and known causes. Formatting omits URLs, header values, and arbitrary text from wrapped or joined errors. The original causes remain available to `errors.Is` and `errors.As`. HTTP diagnostics record their source without raw request or response text. Progress events omit source URLs and checkpoints. The snapshot retains the full URLs for recovery.
+
+The engine checks every redirect target and revalidates any URL rewritten by a custom callback. The ten-request limit applies even when the callback approves every redirect. The initial request counts toward the limit, leaving room for nine redirects.
+
+The local backend allows localhost and private networks by default. With `-allow-private-network=false`, the shared download client connects directly and ignores environment proxies. The [dialer](internal/download/network.go) checks each resolved IP before connecting, including redirect targets. It rejects loopback, private, link-local, shared, and other restricted addresses, including IPv4 addresses mapped into IPv6. A blocked connection returns `ErrNonPublicAddress` and fails without automatic retry. This setting applies to the backend's shared client. Callers of the download package supply their own client.
 
 **Complete when:** retries terminate predictably, resource usage stays bounded under load, and corruption is detected when an expected digest is supplied.
 

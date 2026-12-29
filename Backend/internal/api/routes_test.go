@@ -44,8 +44,8 @@ func (d testDownloads) List() []model.Download {
 	})
 }
 
-func (d testDownloads) Enqueue(id, sourceURL, destination string) error {
-	d[id] = model.Download{ID: id, SourceURL: sourceURL, Destination: destination, Status: model.StatusQueued}
+func (d testDownloads) EnqueueWithSHA256(id, sourceURL, destination string, expected *model.SHA256Digest) error {
+	d[id] = model.Download{ID: id, SourceURL: sourceURL, Destination: destination, ExpectedSHA256: expected, Status: model.StatusQueued}
 	return nil
 }
 
@@ -538,6 +538,11 @@ func TestCreateDownloadRequest(t *testing.T) {
 		{"missing URL", `{"destination":"file"}`, "invalid_url", http.StatusBadRequest},
 		{"invalid destination", `{"source_url":"https://example.com/file","destination":"../file"}`, "invalid_destination", http.StatusBadRequest},
 		{"missing destination", `{"source_url":"https://example.com/file"}`, "invalid_destination", http.StatusBadRequest},
+		{"empty checksum", `{"source_url":"https://example.com/file","destination":"file","expected_sha256":""}`, "invalid_sha256", http.StatusBadRequest},
+		{"short checksum", `{"source_url":"https://example.com/file","destination":"file","expected_sha256":"abcd"}`, "invalid_sha256", http.StatusBadRequest},
+		{"invalid hex", `{"source_url":"https://example.com/file","destination":"file","expected_sha256":"` + strings.Repeat("g", 64) + `"}`, "invalid_sha256", http.StatusBadRequest},
+		{"null checksum", `{"source_url":"https://example.com/file","destination":"file","expected_sha256":null}`, "invalid_sha256", http.StatusBadRequest},
+		{"numeric checksum", `{"source_url":"https://example.com/file","destination":"file","expected_sha256":42}`, "invalid_sha256", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			downloads := testDownloads{}
@@ -571,12 +576,35 @@ func TestCreateDownloadRequest(t *testing.T) {
 	}
 }
 
+func TestRequestSecretsStayOutOfAPIErrors(t *testing.T) {
+	handler := NewHandler(testDownloads{}, testToken, testOrigin)
+	for _, auth := range []string{testToken, "private-bearer"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/downloads?token=private-query",
+			strings.NewReader(`{"source_url":"ftp://example.com/?key=private-url","destination":"file"}`))
+		req.Header.Set("Authorization", "Bearer "+auth)
+		req.Header.Set("Cookie", "session=private-cookie")
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		want := http.StatusUnauthorized
+		if auth == testToken {
+			want = http.StatusBadRequest
+		}
+		if resp.Code != want {
+			t.Fatalf("status = %d, want %d", resp.Code, want)
+		}
+		output := fmt.Sprint(resp.Header()) + resp.Body.String()
+		if strings.Contains(output, "private-") || strings.Contains(output, testToken) {
+			t.Fatal("API error exposed request details")
+		}
+	}
+}
+
 func TestCreateAndGetDownload(t *testing.T) {
 	downloads := testDownloads{}
 	handler := NewHandler(downloads, testToken, testOrigin)
 	const sourceURL = "https://example.com/file?secret=test-value"
 	const destination = "file.bin"
-	body := `{"source_url":"` + sourceURL + `","destination":"` + destination + `"}`
+	body := `{"source_url":"` + sourceURL + `","destination":"` + destination + `","expected_sha256":"` + strings.Repeat("AB", 32) + `"}`
 	post := httptest.NewRequest(http.MethodPost, "/api/v1/downloads", strings.NewReader(body))
 	post.Header.Set("Authorization", "Bearer "+testToken)
 	post.Header.Set("Origin", testOrigin)
@@ -594,6 +622,9 @@ func TestCreateAndGetDownload(t *testing.T) {
 	}
 	if got := downloads[job.ID].SourceURL; got != sourceURL {
 		t.Errorf("enqueued URL = %q, want %q", got, sourceURL)
+	}
+	if digest := downloads[job.ID].ExpectedSHA256; digest == nil || digest[0] != 0xab || digest[31] != 0xab {
+		t.Errorf("enqueued checksum = %x", digest)
 	}
 	if strings.Contains(created.Body.String(), "test-value") {
 		t.Error("create response includes the source URL query value")

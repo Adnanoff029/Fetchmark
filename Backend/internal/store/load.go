@@ -2,14 +2,17 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 
+	"github.com/Adnanoff029/Downloader/internal/fsstate"
 	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
 func Load(path string) (Snapshot, error) {
-	data, err := os.ReadFile(path)
+	data, err := readSnapshot(path)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("read snapshot : %w", err)
 	}
@@ -24,6 +27,34 @@ func Load(path string) (Snapshot, error) {
 	}
 
 	return snapshot, nil
+}
+
+func readSnapshot(path string) ([]byte, error) {
+	// Check the directory entry before opening it and verify the opened file
+	// before tightening permissions. A linked target may belong to another app.
+	entry, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !entry.Mode().IsRegular() {
+		return nil, errors.New("snapshot must be a regular file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(entry, opened) {
+		return nil, errors.New("snapshot changed while opening it")
+	}
+	if err := fsstate.ProtectSnapshot(file, opened); err != nil {
+		return nil, fmt.Errorf("protect snapshot: %w", err)
+	}
+	return io.ReadAll(file)
 }
 
 // Validate checks the snapshot's version and the consistency of its jobs and queue.
@@ -45,6 +76,10 @@ func validateSnapshot(snapshot Snapshot) error {
 		}
 		if !job.Status.Valid() {
 			return fmt.Errorf("job %q has unknown status %q", job.ID, job.Status)
+		}
+		if job.RetryCount < 0 || (job.Status == model.StatusRetryWait && (job.RetryCount == 0 || job.RetryAt.IsZero())) ||
+			(job.Status != model.StatusRetryWait && !job.RetryAt.IsZero()) {
+			return fmt.Errorf("job %q has invalid retry metadata", job.ID)
 		}
 		if publication := job.PendingPublication; publication != nil {
 			if publication.PartialPath == "" || publication.Size < 0 {

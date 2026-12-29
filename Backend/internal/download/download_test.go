@@ -889,8 +889,13 @@ func TestDownloadValidatesRedirects(t *testing.T) {
 
 func TestDownloadPreservesRedirectPolicy(t *testing.T) {
 	want := errors.New("custom redirect policy")
+	calls := 0
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls > 10 {
+				return nil, errors.New("redirect limit bypassed")
+			}
 			resp := textResponse(r, http.StatusFound, "")
 			resp.Header.Set("Location", "https://example.com/next")
 			return resp, nil
@@ -902,14 +907,35 @@ func TestDownloadPreservesRedirectPolicy(t *testing.T) {
 	} else {
 		requireErrorKind(t, err, KindRedirect)
 	}
-	client.CheckRedirect = nil
-	if err := Download(context.Background(), client, "https://example.com/start", t.TempDir(), "file", 30*time.Second); err == nil || !strings.Contains(err.Error(), "10 redirects") {
-		t.Fatalf("default redirect limit not preserved: %v", err)
-	} else {
-		requireErrorKind(t, err, KindRedirect)
+	for _, policy := range []struct {
+		name  string
+		check func(*http.Request, []*http.Request) error
+	}{
+		{name: "default"},
+		{name: "permissive callback", check: func(*http.Request, []*http.Request) error { return nil }},
+	} {
+		t.Run(policy.name, func(t *testing.T) {
+			calls = 0
+			client.CheckRedirect = policy.check
+			err := Download(t.Context(), client, "https://example.com/start", t.TempDir(), "file", time.Second)
+			requireErrorKind(t, err, KindRedirect)
+			if calls != 10 {
+				t.Fatalf("requests = %d, want 10", calls)
+			}
+			if (client.CheckRedirect == nil) != (policy.check == nil) {
+				t.Fatal("Download changed the shared client")
+			}
+		})
 	}
-	if client.CheckRedirect != nil {
-		t.Fatal("Download changed the shared client")
+	calls = 0
+	client.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+		req.URL.Scheme = "ftp"
+		return nil
+	}
+	err := Download(t.Context(), client, "https://example.com/start", t.TempDir(), "file", time.Second)
+	requireErrorKind(t, err, KindValidation)
+	if calls != 1 {
+		t.Fatalf("sent %d requests after callback rewrote the target", calls)
 	}
 }
 

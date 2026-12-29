@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -35,6 +36,73 @@ func TestSaveReplacesSnapshot(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("loaded snapshot = %+v, want %+v", got, want)
+	}
+}
+
+func TestSnapshotKeepsURLPrivate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), SnapshotFilename)
+	want := Snapshot{
+		Version: SnapshotVersion,
+		Jobs: []JobRecord{{
+			ID: "job", Status: model.StatusPaused, SourceURL: "https://example.com/file?token=private",
+			Checkpoint: &CheckpointRecord{ResponseURL: "https://example.com/next?key=private"},
+		}},
+	}
+	if err := Save(path, want); err != nil {
+		t.Fatal(err)
+	}
+	checkPrivate := func() {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("snapshot permissions = %o, want owner only", info.Mode().Perm())
+		}
+	}
+	if runtime.GOOS != "windows" {
+		checkPrivate()
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("loading changed the saved URLs")
+	}
+	if runtime.GOOS != "windows" {
+		checkPrivate()
+	}
+}
+
+func TestLoadDoesNotChangeLinkedFiles(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "other")
+	if err := os.WriteFile(target, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range []func(string, string) error{os.Symlink, os.Link} {
+		path := filepath.Join(t.TempDir(), SnapshotFilename)
+		if err := link(target, path); err != nil {
+			t.Skipf("link unavailable: %v", err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Error("accepted a linked snapshot")
+		}
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o644 {
+			t.Error("loading changed the target file's permissions")
+		}
 	}
 }
 

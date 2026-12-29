@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -186,10 +187,13 @@ func TestOpenPersistentManagerRecoversPendingPublication(t *testing.T) {
 		name        string
 		alreadyLink bool
 		conflict    bool
+		badDigest   bool
 	}{
 		{name: "staged partial alone"},
 		{name: "published hard link", alreadyLink: true},
 		{name: "unrelated destination", conflict: true},
+		{name: "corrupted staged partial", badDigest: true},
+		{name: "corrupted published link", alreadyLink: true, badDigest: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -209,10 +213,15 @@ func TestOpenPersistentManagerRecoversPendingPublication(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			digest := model.SHA256Digest(sha256.Sum256([]byte(payload)))
+			if tc.badDigest {
+				digest[0] ^= 1
+			}
 			snapshot := store.Snapshot{
 				Version: store.SnapshotVersion,
 				Jobs: []store.JobRecord{{
 					ID: "publishing", Destination: final, Status: model.StatusDownloading,
+					ExpectedSHA256:     &digest,
 					Checkpoint:         &store.CheckpointRecord{PartialPath: partial, WrittenBytes: 4},
 					PendingPublication: &store.PublicationRecord{PartialPath: partial, Size: int64(len(payload))},
 				}},
@@ -235,16 +244,25 @@ func TestOpenPersistentManagerRecoversPendingPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			job := saved.Jobs[0]
-			if job.Status != wantStatus || job.Checkpoint != nil || (job.PendingPublication != nil) != tc.conflict {
-				t.Fatalf("saved recovery record = %+v, want %q and pending publication = %t", job, wantStatus, tc.conflict)
+			if tc.badDigest {
+				wantStatus = model.StatusFailed
 			}
-			if got := m.registry[job.ID].Snapshot().Status; got != wantStatus {
-				t.Errorf("manager job status = %q, want %q", got, wantStatus)
+			pending := tc.conflict || tc.badDigest
+			if job.Status != wantStatus || job.Checkpoint != nil || (job.PendingPublication != nil) != pending {
+				t.Fatalf("saved recovery record = %+v, want %q and pending publication = %t", job, wantStatus, pending)
 			}
-			if data, err := os.ReadFile(finalPath); err != nil || string(data) != wantFinal {
+			restored := m.registry[job.ID].Snapshot()
+			if restored.Status != wantStatus || restored.ExpectedSHA256 == nil || *restored.ExpectedSHA256 != digest {
+				t.Errorf("manager job = %+v, want status %q and saved digest", restored, wantStatus)
+			}
+			if tc.badDigest && !tc.alreadyLink {
+				if _, err := os.Lstat(finalPath); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("unexpected publication on mismatch: %v", err)
+				}
+			} else if data, err := os.ReadFile(finalPath); err != nil || string(data) != wantFinal {
 				t.Errorf("final file = %q, error = %v, want %q", data, err, wantFinal)
 			}
-			if tc.conflict {
+			if pending {
 				if data, err := os.ReadFile(partialPath); err != nil || string(data) != payload {
 					t.Errorf("partial after conflict = %q, error = %v, want %q", data, err, payload)
 				}

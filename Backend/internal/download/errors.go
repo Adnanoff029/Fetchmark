@@ -8,11 +8,20 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"syscall"
+)
+
+const (
+	copyBufferSize = 32 * 1024
 )
 
 // ErrPauseRequested is the context cancellation cause for an explicit pause request.
-var ErrPauseRequested = errors.New("download pause requested")
+var (
+	ErrPauseRequested   = errors.New("download pause requested")
+	ErrChecksumMismatch = errors.New("SHA-256 checksum mismatch")
+)
 
 // ErrorKind identifies a failure category without requiring message parsing.
 type ErrorKind string
@@ -42,25 +51,45 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
-// Omit request URLs from direct and joined causes when formatting our errors.
-// Unwrap still exposes the original url.Error for programmatic inspection.
+// safeDetail contains only messages constructed by the downloader from trusted
+// text and numbers. External errors can include complete requests or headers.
+type safeDetail string
+
+func (d safeDetail) Error() string { return string(d) }
+
+// Format known causes without printing arbitrary error or wrapper text.
+// Unwrap still exposes the original errors for errors.Is and errors.As.
 func causeText(err error) string {
-	if requestErr, ok := err.(*url.Error); ok {
-		return causeText(requestErr.Err)
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+	switch cause := err.(type) {
+	case *Error, *HTTPStatusError, *SizeMismatchError, syscall.Errno, safeDetail:
+		return cause.Error()
+	case *url.Error:
+		return causeText(cause.Err)
+	case *net.DNSError:
+		return "DNS lookup failed"
+	case interface{ Unwrap() []error }:
 		var parts []string
-		for _, cause := range joined.Unwrap() {
-			parts = append(parts, causeText(cause))
+		for _, child := range cause.Unwrap() {
+			parts = append(parts, causeText(child))
 		}
 		return strings.Join(parts, "\n")
+	case interface{ Unwrap() error }:
+		return causeText(cause.Unwrap())
 	}
-	return fmt.Sprint(err)
+	switch err {
+	case context.Canceled, context.DeadlineExceeded, io.ErrShortWrite, io.ErrUnexpectedEOF,
+		os.ErrExist, os.ErrNotExist, os.ErrPermission, os.ErrClosed,
+		ErrPauseRequested, ErrTransferIdleTimeout, ErrChecksumMismatch, ErrNonPublicAddress:
+		return err.Error()
+	default:
+		return "details withheld"
+	}
 }
 
 // HTTPStatusError records an unacceptable response without storing its body.
 type HTTPStatusError struct {
 	StatusCode int
+	RetryAfter string // Raw Retry-After header value, empty when absent.
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -108,12 +137,6 @@ func interrupted(ctx context.Context, op string, err error) error {
 	return failure(kind, op, errors.Join(cause, ctx.Err(), err))
 }
 
-// Wrapping both sides of io.Copy distinguishes a failed network read from a
-// failed disk write even when their underlying error types happen to overlap.
-func copyBody(dst io.Writer, src io.Reader) (int64, error) {
-	return io.Copy(fileWriter{dst}, responseReader{src})
-}
-
 type responseReader struct{ io.Reader }
 
 func (r responseReader) Read(p []byte) (int, error) {
@@ -139,4 +162,9 @@ func (w fileWriter) Write(p []byte) (int, error) {
 		err = failure(KindFilesystem, "write partial file", err)
 	}
 	return n, err
+}
+
+func copyBody(dst io.Writer, src io.Reader) (int64, error) {
+	buf := make([]byte, copyBufferSize)
+	return io.CopyBuffer(fileWriter{dst}, responseReader{src}, buf)
 }

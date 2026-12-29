@@ -283,7 +283,7 @@ func prepareResumePartial(parent *os.Root, file *os.File, name, destination stri
 		return failure(KindFilesystem, "inspect resume partial before appending", errors.Join(statErr, pathErr))
 	}
 	if !os.SameFile(opened, current) {
-		return failure(KindFilesystem, "prepare resume partial", errors.New("resume partial changed"))
+		return failure(KindFilesystem, "prepare resume partial", safeDetail("resume partial changed"))
 	}
 
 	// A crash after publication can leave both paths linked to the same file.
@@ -325,9 +325,9 @@ func appendResumeBody(ctx context.Context, file *os.File, reader io.Reader, offs
 	}
 	if err == nil {
 		var extra int64
-		extra, err = copyBody(io.Discard, io.LimitReader(reader, 1))
+		extra, err = io.CopyBuffer(fileWriter{io.Discard}, responseReader{io.LimitReader(reader, 1)}, make([]byte, 1))
 		if extra > 0 {
-			err = errors.Join(failure(KindProtocol, "verify resume body size", errors.New("response exceeds the declared range")), err)
+			err = errors.Join(failure(KindProtocol, "verify resume body size", safeDetail("response exceeds the declared range")), err)
 		}
 	}
 
@@ -345,10 +345,13 @@ func appendResumeBody(ctx context.Context, file *os.File, reader io.Reader, offs
 func finishResume(ctx context.Context, cancel context.CancelCauseFunc, parent *os.Root, file *os.File, closeFile func() error,
 	name, destination string, response *http.Response, checkpoint model.ResumeCheckpoint, expected int64,
 	idleTimeout time.Duration, onProgress func(Progress), onPaused func(model.ResumeCheckpoint) error,
-	responseURL string, options *checkpointOptions,
+	responseURL string, options *checkpointOptions, expectedSHA256 *model.SHA256Digest,
 ) (retry bool, err error) {
 	offset := checkpoint.WrittenBytes
 	if err := prepareResumePartial(parent, file, name, destination, offset); err != nil {
+		return false, err
+	}
+	if err := checkDiskSpace(file, expected); err != nil {
 		return false, err
 	}
 	total := offset + expected
@@ -422,7 +425,7 @@ func finishResume(ctx context.Context, cancel context.CancelCauseFunc, parent *o
 		return false, interrupted(ctx, "resume stopped", err)
 	}
 
-	keepPartial, err := publishPartial(parent, file, closeFile, name, destination, total, options)
+	keepPartial, err := publishPartial(ctx, parent, file, closeFile, name, destination, total, options, expectedSHA256)
 	if err != nil {
 		return false, err
 	}

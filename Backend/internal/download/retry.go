@@ -1,14 +1,25 @@
 package download
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"syscall"
+
+	"github.com/Adnanoff029/Downloader/internal/fsstate"
 )
 
 // IsRetryable reports whether a transfer failure qualifies for automatic retry.
 func IsRetryable(err error) bool {
+	if errors.Is(err, ErrPauseRequested) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrPermission) || fsstate.IsDiskFull(err) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) && !errors.Is(err, ErrTransferIdleTimeout) {
+		return false
+	}
 	var transferErr *Error
 	if !errors.As(err, &transferErr) {
 		return false

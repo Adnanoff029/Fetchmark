@@ -32,6 +32,9 @@ func NewManagerFromSnapshot(maxActive int, client *http.Client, downloadDir stri
 	manager := NewManager(maxActive, client, downloadDir, idleTimeout)
 	for _, job := range downloads {
 		manager.registry[job.ID] = model.NewDownloadState(job)
+		if job.Status == model.StatusRetryWait {
+			manager.restoredRetries = append(manager.restoredRetries, job.ID)
+		}
 	}
 	for _, job := range snapshot.Jobs {
 		if job.PendingPublication != nil {
@@ -60,10 +63,11 @@ func recoverPublications(path, downloadDir string, snapshot *store.Snapshot) err
 			continue
 		}
 		publication := model.PendingPublication(*job.PendingPublication)
-		err := download.RecoverPublication(root, job.Destination, publication)
+		err := download.RecoverPublication(root, job.Destination, publication, job.ExpectedSHA256)
 		if err != nil {
 			var sizeErr *download.SizeMismatchError
-			if !errors.Is(err, os.ErrExist) && !errors.Is(err, os.ErrNotExist) && !errors.As(err, &sizeErr) {
+			if !errors.Is(err, os.ErrExist) && !errors.Is(err, os.ErrNotExist) && !errors.As(err, &sizeErr) &&
+				!errors.Is(err, download.ErrChecksumMismatch) {
 				return fmt.Errorf("recover download %q: %w", job.ID, err)
 			}
 			// Keep the staged record and both files for later recovery if a
@@ -103,12 +107,15 @@ func restoreJobs(root *os.Root, snapshot store.Snapshot) ([]model.Download, erro
 	downloads := make([]model.Download, 0, len(snapshot.Jobs))
 	for _, job := range snapshot.Jobs {
 		downloadRecord := model.Download{
-			ID:          job.ID,
-			SourceURL:   job.SourceURL,
-			Destination: job.Destination,
-			Status:      job.Status,
-			CreatedAt:   job.CreatedAt,
-			UpdatedAt:   job.UpdatedAt,
+			ID:             job.ID,
+			SourceURL:      job.SourceURL,
+			Destination:    job.Destination,
+			ExpectedSHA256: job.ExpectedSHA256,
+			Status:         job.Status,
+			CreatedAt:      job.CreatedAt,
+			UpdatedAt:      job.UpdatedAt,
+			RetryCount:     job.RetryCount,
+			RetryAt:        job.RetryAt,
 		}
 		if job.PendingPublication != nil {
 			downloadRecord.Status = model.StatusFailed

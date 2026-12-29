@@ -21,12 +21,15 @@ type Download struct {
 	ID              string
 	SourceURL       string
 	Destination     string
+	ExpectedSHA256  *SHA256Digest
 	Status          Status
 	DownloadedBytes int64
 	TotalBytes      *int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	Checkpoint      *ResumeCheckpoint
+	RetryCount      int
+	RetryAt         time.Time
 }
 
 type Status string
@@ -61,7 +64,9 @@ func (s Status) CanTransitionTo(next Status) bool {
 		return next == StatusCompleted || next == StatusPausing || next == StatusRetryWait || next == StatusFailed || next == StatusCanceled
 	case StatusPausing:
 		return next == StatusPaused || next == StatusCanceled || next == StatusCompleted || next == StatusFailed
-	case StatusPaused, StatusRetryWait, StatusFailed:
+	case StatusRetryWait:
+		return next == StatusQueued || next == StatusPaused || next == StatusCanceled
+	case StatusPaused, StatusFailed:
 		return next == StatusQueued || next == StatusCanceled
 	default:
 		return false

@@ -3,13 +3,16 @@ package download
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -53,16 +56,29 @@ func TestDownloadValidationErrorCategory(t *testing.T) {
 }
 
 func TestDownloadHTTPStatusDetails(t *testing.T) {
-	for _, code := range []int{http.StatusNotFound, http.StatusServiceUnavailable} {
-		t.Run(http.StatusText(code), func(t *testing.T) {
+	for _, tc := range []struct {
+		code       int
+		retryAfter string
+	}{
+		{http.StatusNotFound, ""},
+		{http.StatusServiceUnavailable, "120"},
+	} {
+		t.Run(http.StatusText(tc.code), func(t *testing.T) {
 			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return textResponse(r, code, "error page"), nil
+				response := textResponse(r, tc.code, "error page")
+				if tc.retryAfter != "" {
+					response.Header.Set("Retry-After", tc.retryAfter)
+				}
+				return response, nil
 			})}
 			err := Download(t.Context(), client, "https://example.com/file", t.TempDir(), "file", time.Second)
 			requireErrorKind(t, err, KindHTTP)
 			var status *HTTPStatusError
-			if !errors.As(err, &status) || status.StatusCode != code {
-				t.Fatalf("missing HTTP status %d: %v", code, err)
+			if !errors.As(err, &status) || status.StatusCode != tc.code {
+				t.Fatalf("missing HTTP status %d: %v", tc.code, err)
+			}
+			if status.RetryAfter != tc.retryAfter {
+				t.Fatalf("Retry-After = %q, want %q", status.RetryAfter, tc.retryAfter)
 			}
 		})
 	}
@@ -82,6 +98,31 @@ func TestDownloadNetworkCause(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "password") || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("request URL secrets appeared in the formatted error: %v", err)
+	}
+}
+
+func TestWrappedRequestSecretsStayOutOfErrorsAndLogs(t *testing.T) {
+	cause := errors.New("Authorization: Bearer auth-value\r\nCookie: session=cookie-value")
+	requestErr := &url.Error{
+		Op: "Get", URL: "https://user:password-value@example.com/file?token=query-value", Err: cause,
+	}
+	wrapped := fmt.Errorf("proxy authorization: proxy-value: %w", requestErr)
+	err := networkFailure("request download", errors.Join(wrapped, context.DeadlineExceeded))
+	var logs strings.Builder
+	slog.New(slog.NewJSONHandler(&logs, nil)).Error("transfer failed", "error", err)
+	for _, output := range []string{err.Error(), logs.String()} {
+		for _, secret := range []string{"password-value", "query-value", "auth-value", "cookie-value", "proxy-value"} {
+			if strings.Contains(output, secret) {
+				t.Errorf("formatted output includes %s", secret)
+			}
+		}
+		if !strings.Contains(output, "request download") || !strings.Contains(output, context.DeadlineExceeded.Error()) {
+			t.Error("formatted output lost the operation or deadline")
+		}
+	}
+	var original *url.Error
+	if !errors.Is(err, cause) || !errors.As(err, &original) || original != requestErr {
+		t.Fatal("redaction lost the underlying network error")
 	}
 }
 
@@ -135,6 +176,27 @@ type writeFunc func([]byte) (int, error)
 
 func (f writeFunc) Write(p []byte) (int, error) { return f(p) }
 
+func TestCopyBodyLimitsReadSize(t *testing.T) {
+	const limit = 32 * 1024
+	payload := strings.Repeat("0123456789", 10000)
+	src := strings.NewReader(payload)
+	var dst strings.Builder
+	largestRead := 0
+	written, err := copyBody(&dst, readFunc(func(p []byte) (int, error) {
+		largestRead = max(largestRead, len(p))
+		return src.Read(p)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if largestRead > limit {
+		t.Errorf("largest read requested %d bytes, limit is %d", largestRead, limit)
+	}
+	if written != int64(len(payload)) || dst.String() != payload {
+		t.Errorf("copied %d bytes, want all %d bytes in order", written, len(payload))
+	}
+}
+
 func TestCopyBodyDistinguishesReadAndWriteFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -147,6 +209,9 @@ func TestCopyBodyDistinguishesReadAndWriteFailures(t *testing.T) {
 		// not an assumption about which error types a network or disk can return.
 		{"read", readFunc(func([]byte) (int, error) { return 0, os.ErrPermission }), io.Discard, KindNetwork, os.ErrPermission},
 		{"write", strings.NewReader("data"), writeFunc(func([]byte) (int, error) { return 0, os.ErrPermission }), KindFilesystem, os.ErrPermission},
+		{"disk full", strings.NewReader("data"), writeFunc(func([]byte) (int, error) {
+			return 2, syscall.ENOSPC
+		}), KindFilesystem, syscall.ENOSPC},
 		{"short write", strings.NewReader("data"), writeFunc(func(p []byte) (int, error) { return len(p) - 1, nil }), KindFilesystem, io.ErrShortWrite},
 		{"truncated read", readFunc(func([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }), io.Discard, KindProtocol, io.ErrUnexpectedEOF},
 	} {

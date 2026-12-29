@@ -2,7 +2,6 @@ package download
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,10 +14,16 @@ import (
 
 func downloadWithStateAndCheckpoints(ctx context.Context, client *http.Client, downloadDir string, state *model.DownloadState, idleTimeout time.Duration, publish func(model.ProgressSnapshot), options *checkpointOptions) error {
 	if state == nil {
-		return failure(KindValidation, "validate download state", errors.New("download state is required"))
+		return failure(KindValidation, "validate download state", safeDetail("download state is required"))
 	}
 
 	job := state.Snapshot()
+	if options != nil {
+		options.hasCheckpoint = func(path string) bool {
+			saved := state.Snapshot().Checkpoint
+			return saved != nil && saved.PartialPath == path && saved.WrittenBytes > 0
+		}
+	}
 	var reporter *model.ProgressReporter
 	if publish != nil {
 		reporter = model.NewProgressReporter(state, publish)
@@ -33,7 +38,7 @@ func downloadWithStateAndCheckpoints(ctx context.Context, client *http.Client, d
 		if reporter != nil {
 			reporter.MaybePublish(time.Now())
 		}
-	}, true, state.MarkPaused, job.Checkpoint, options)
+	}, true, state.MarkPaused, job.Checkpoint, options, job.ExpectedSHA256)
 	if reporter != nil {
 		reporter.Flush(time.Now())
 	}
@@ -86,6 +91,7 @@ type progressWriter struct {
 
 type checkpointOptions struct {
 	interval         time.Duration
+	hasCheckpoint    func(string) bool
 	save             func(model.ResumeCheckpoint) error
 	reset            func(model.ResumeCheckpoint) error
 	stagePublication func(model.PendingPublication) (bool, error)

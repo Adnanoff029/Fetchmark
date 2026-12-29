@@ -18,6 +18,26 @@ func TestLoadValidatesSnapshot(t *testing.T) {
 			data: `{"version":1,"jobs":[{"id":"a","status":"downloading"},{"id":"b","status":"pausing"},{"id":"c","status":"canceled"}]}`,
 		},
 		{
+			name:      "invalid checksum",
+			data:      `{"version":1,"jobs":[{"id":"a","status":"paused","expected_sha256":"invalid"}]}`,
+			wantError: "expected_sha256",
+		},
+		{
+			name:      "retry without deadline",
+			data:      `{"version":1,"jobs":[{"id":"a","status":"retry_wait","retry_count":1}]}`,
+			wantError: "invalid retry metadata",
+		},
+		{
+			name:      "negative retry count",
+			data:      `{"version":1,"jobs":[{"id":"a","status":"failed","retry_count":-1}]}`,
+			wantError: "invalid retry metadata",
+		},
+		{
+			name:      "deadline on paused job",
+			data:      `{"version":1,"jobs":[{"id":"a","status":"paused","retry_at":"2026-01-01T00:00:00Z"}]}`,
+			wantError: "invalid retry metadata",
+		},
+		{
 			name:      "empty job ID",
 			data:      `{"version":1,"jobs":[{"status":"paused"}]}`,
 			wantError: "empty ID",
