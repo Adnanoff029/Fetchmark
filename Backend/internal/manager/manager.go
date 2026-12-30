@@ -34,6 +34,7 @@ type Manager struct {
 	downloadDir         string
 	idleTimeout         time.Duration
 	checkpointInterval  time.Duration
+	parallelWorkers     int
 	retryPolicy         config.RetryPolicy
 	retryTimers         map[string]*time.Timer
 	readyRetries        []string
@@ -49,18 +50,19 @@ type Manager struct {
 func NewManager(maxActive int, client *http.Client, downloadDir string, idleTimeout time.Duration) *Manager {
 	defaults := config.DefaultConfig()
 	return &Manager{
-		registry:      make(map[string]*model.DownloadState),
-		publications:  make(map[string]model.PendingPublication),
-		maxActive:     maxActive,
-		maxQueued:     defaults.MaxQueued,
-		client:        client,
-		downloadDir:   downloadDir,
-		idleTimeout:   idleTimeout,
-		retryPolicy:   defaults.Retry,
-		retryTimers:   make(map[string]*time.Timer),
-		activeCancels: make(map[string]context.CancelCauseFunc),
-		subscribers:   make(map[chan Event]struct{}),
-		closed:        false,
+		registry:        make(map[string]*model.DownloadState),
+		publications:    make(map[string]model.PendingPublication),
+		maxActive:       maxActive,
+		maxQueued:       defaults.MaxQueued,
+		parallelWorkers: defaults.ParallelWorkers,
+		client:          client,
+		downloadDir:     downloadDir,
+		idleTimeout:     idleTimeout,
+		retryPolicy:     defaults.Retry,
+		retryTimers:     make(map[string]*time.Timer),
+		activeCancels:   make(map[string]context.CancelCauseFunc),
+		subscribers:     make(map[chan Event]struct{}),
+		closed:          false,
 	}
 }
 
@@ -72,6 +74,20 @@ func (m *Manager) ConfigureQueueLimit(maxQueued int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.maxQueued = maxQueued
+	return nil
+}
+
+// ConfigureParallelWorkers sets the per-download limit for new attempts.
+func (m *Manager) ConfigureParallelWorkers(workers int) error {
+	if workers < 1 || workers > model.MaxParallelRanges {
+		return fmt.Errorf("parallel workers must be between 1 and %d", model.MaxParallelRanges)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if workers > 1 && m.snapshotPath == "" {
+		return errors.New("parallel workers require a persistent manager")
+	}
+	m.parallelWorkers = workers
 	return nil
 }
 
@@ -245,8 +261,11 @@ func (m *Manager) run(ctx context.Context, state *model.DownloadState) {
 			}
 			return staged, err
 		}
-		err = download.DownloadWithStateAndCheckpoints(ctx, m.client, m.downloadDir, state, m.idleTimeout, publishProgress,
-			m.checkpointInterval, saveCheckpoint, resetCheckpoint, stagePublication)
+		m.mu.Lock()
+		workers := m.parallelWorkers
+		m.mu.Unlock()
+		err = download.DownloadParallelWithStateAndCheckpoints(ctx, m.client, m.downloadDir, state, m.idleTimeout, publishProgress,
+			m.checkpointInterval, saveCheckpoint, resetCheckpoint, stagePublication, workers)
 	}
 	status := model.StatusCompleted
 	if err != nil {

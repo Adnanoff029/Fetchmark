@@ -34,6 +34,9 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	if cfg.MaxConnsPerHost != 2 {
 		t.Fatalf("max connections per host = %d, want 2", cfg.MaxConnsPerHost)
 	}
+	if cfg.ParallelWorkers != 1 {
+		t.Fatalf("parallel workers = %d, want 1", cfg.ParallelWorkers)
+	}
 	if cfg.CheckpointInterval != 5*time.Second {
 		t.Fatalf("unexpected checkpoint interval default: %v", cfg.CheckpointInterval)
 	}
@@ -46,6 +49,7 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	cfg, err = Load([]string{
 		"-listen", "[::1]:0", "-max-active", "5", "-connect-timeout", "2s",
 		"-max-conns", "1", "-max-conns-per-host", "4", "-max-queued", "1",
+		"-parallel-workers", "3",
 		"-allow-private-network=false",
 		"-transfer-idle-timeout", "3s", "-checkpoint-interval", "7s", "-download-dir", t.TempDir(),
 		"-tcp-keep-alive", "45s", "-max-header-bytes", "8192", "-frontend-origin", "http://localhost:5173",
@@ -71,6 +75,9 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	}
 	if cfg.MaxConnsPerHost != 4 {
 		t.Fatalf("max connections per host = %d, want 4", cfg.MaxConnsPerHost)
+	}
+	if cfg.ParallelWorkers != 3 {
+		t.Fatalf("parallel workers = %d, want 3", cfg.ParallelWorkers)
 	}
 	if cfg.CheckpointInterval != 7*time.Second {
 		t.Fatalf("checkpoint interval = %v, want 7s", cfg.CheckpointInterval)
@@ -98,6 +105,8 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"invalid private network flag", []string{"-allow-private-network=invalid"}, "invalid boolean value"},
 		{"frontend origin with path", []string{"-frontend-origin", "http://localhost:5173/"}, "HTTP or HTTPS origin"},
 		{"zero workers", []string{"-max-active", "0"}, "at least 1"},
+		{"zero parallel workers", []string{"-parallel-workers", "0"}, "between 1 and 16"},
+		{"too many parallel workers", []string{"-parallel-workers", "17"}, "between 1 and 16"},
 		{"zero queue limit", []string{"-max-queued", "0"}, "-max-queued must be at least 1"},
 		{"negative queue limit", []string{"-max-queued", "-1"}, "-max-queued must be at least 1"},
 		{"zero total connections", []string{"-max-conns", "0"}, "-max-conns must be at least 1"},

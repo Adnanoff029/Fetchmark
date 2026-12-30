@@ -44,10 +44,12 @@ type PublicationRecord struct {
 // CheckpointRecord describes a saved resume point. Its zero value represents
 // a pause before a partial file exists.
 type CheckpointRecord struct {
-	PartialPath  string `json:"partial_path"`
-	WrittenBytes int64  `json:"written_bytes"`
-	TotalBytes   int64  `json:"total_bytes"`
-	TotalKnown   bool   `json:"total_known"`
-	IfRange      string `json:"if_range"`
-	ResponseURL  string `json:"response_url"`
+	PartialPath   string `json:"partial_path"`
+	WrittenBytes  int64  `json:"written_bytes"`
+	TotalBytes    int64  `json:"total_bytes"`
+	TotalKnown    bool   `json:"total_known"`
+	IfRange       string `json:"if_range"`
+	ResponseURL   string `json:"response_url"`
+	RangeCount    uint8  `json:"range_count,omitempty"`
+	CompletedMask uint16 `json:"completed_mask,omitempty"`
 }

@@ -126,6 +126,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		"max_queued", cfg.MaxQueued,
 		"max_conns", cfg.MaxConns,
 		"max_conns_per_host", cfg.MaxConnsPerHost,
+		"parallel_workers", cfg.ParallelWorkers,
 		"connect_timeout", cfg.ConnectTimeout.String(),
 		"tcp_keep_alive", cfg.TCPKeepAlive.String(),
 		"tls_handshake_timeout", cfg.TLSHandshakeTimeout.String(),
@@ -151,6 +152,12 @@ func loadDownloadManager(cfg config.Config, client *http.Client) (*manager.Manag
 	}
 	if cfg.MaxQueued != 0 {
 		if err := downloads.ConfigureQueueLimit(cfg.MaxQueued); err != nil {
+			downloads.Shutdown()
+			return nil, err
+		}
+	}
+	if cfg.ParallelWorkers != 0 {
+		if err := downloads.ConfigureParallelWorkers(cfg.ParallelWorkers); err != nil {
 			downloads.Shutdown()
 			return nil, err
 		}

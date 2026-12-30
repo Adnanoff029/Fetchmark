@@ -2,13 +2,18 @@ package model
 
 import "time"
 
+// MaxParallelRanges is the number of intervals representable in CompletedMask.
+const MaxParallelRanges = 16
+
 type ResumeCheckpoint struct {
-	PartialPath  string
-	WrittenBytes int64
-	TotalBytes   int64
-	TotalKnown   bool
-	IfRange      string
-	ResponseURL  string
+	PartialPath   string
+	WrittenBytes  int64
+	TotalBytes    int64
+	TotalKnown    bool
+	IfRange       string
+	ResponseURL   string
+	RangeCount    uint8  // Zero means WrittenBytes is a contiguous prefix.
+	CompletedMask uint16 // Bit i identifies a verified interval in the saved plan.
 }
 
 // PendingPublication identifies a complete partial awaiting publication.

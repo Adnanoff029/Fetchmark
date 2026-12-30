@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Adnanoff029/Downloader/internal/fsstate"
+	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
 type Config struct {
@@ -28,6 +29,7 @@ type Config struct {
 	MaxQueued             int
 	MaxConns              int
 	MaxConnsPerHost       int
+	ParallelWorkers       int
 	ConnectTimeout        time.Duration
 	TCPKeepAlive          time.Duration
 	TLSHandshakeTimeout   time.Duration
@@ -76,6 +78,7 @@ func DefaultConfig() Config {
 		MaxQueued:             100,
 		MaxConns:              8,
 		MaxConnsPerHost:       2,
+		ParallelWorkers:       1,
 		ConnectTimeout:        10 * time.Second,
 		TCPKeepAlive:          30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -105,6 +108,7 @@ func Load(args []string, output io.Writer) (Config, error) {
 	flags.IntVar(&cfg.MaxQueued, "max-queued", cfg.MaxQueued, "maximum number of waiting downloads")
 	flags.IntVar(&cfg.MaxConns, "max-conns", cfg.MaxConns, "maximum outbound HTTP connections across all hosts")
 	flags.IntVar(&cfg.MaxConnsPerHost, "max-conns-per-host", cfg.MaxConnsPerHost, "maximum outbound HTTP connections per host")
+	flags.IntVar(&cfg.ParallelWorkers, "parallel-workers", cfg.ParallelWorkers, "maximum range workers per download (1 uses a single stream)")
 	flags.DurationVar(&cfg.ConnectTimeout, "connect-timeout", cfg.ConnectTimeout, "outbound connection timeout")
 	flags.DurationVar(&cfg.TCPKeepAlive, "tcp-keep-alive", cfg.TCPKeepAlive, "outbound TCP keep-alive interval")
 	flags.DurationVar(&cfg.TLSHandshakeTimeout, "tls-handshake-timeout", cfg.TLSHandshakeTimeout, "outbound TLS handshake timeout")
@@ -161,6 +165,9 @@ func (cfg *Config) validate() error {
 	}
 	if cfg.MaxConnsPerHost < 1 {
 		return errors.New("-max-conns-per-host must be at least 1")
+	}
+	if cfg.ParallelWorkers < 1 || cfg.ParallelWorkers > model.MaxParallelRanges {
+		return fmt.Errorf("-parallel-workers must be between 1 and %d", model.MaxParallelRanges)
 	}
 	if err := cfg.Retry.Validate(); err != nil {
 		return err

@@ -12,7 +12,7 @@ import (
 	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
-func downloadWithStateAndCheckpoints(ctx context.Context, client *http.Client, downloadDir string, state *model.DownloadState, idleTimeout time.Duration, publish func(model.ProgressSnapshot), options *checkpointOptions) error {
+func downloadWithStateAndCheckpoints(ctx context.Context, client *http.Client, downloadDir string, state *model.DownloadState, idleTimeout time.Duration, publish func(model.ProgressSnapshot), options *checkpointOptions, workers int) error {
 	if state == nil {
 		return failure(KindValidation, "validate download state", safeDetail("download state is required"))
 	}
@@ -38,7 +38,7 @@ func downloadWithStateAndCheckpoints(ctx context.Context, client *http.Client, d
 		if reporter != nil {
 			reporter.MaybePublish(time.Now())
 		}
-	}, true, state.MarkPaused, job.Checkpoint, options, job.ExpectedSHA256)
+	}, true, state.MarkPaused, job.Checkpoint, options, job.ExpectedSHA256, workers)
 	if reporter != nil {
 		reporter.Flush(time.Now())
 	}
@@ -50,7 +50,7 @@ func downloadWithStateAndCheckpoints(ctx context.Context, client *http.Client, d
 // periodically during copying, and once after the transfer returns. Use the
 // returned error to determine the transfer outcome.
 func DownloadWithState(ctx context.Context, client *http.Client, downloadDir string, state *model.DownloadState, idleTimeout time.Duration, publish func(model.ProgressSnapshot)) error {
-	return downloadWithStateAndCheckpoints(ctx, client, downloadDir, state, idleTimeout, publish, nil)
+	return downloadWithStateAndCheckpoints(ctx, client, downloadDir, state, idleTimeout, publish, nil, 1)
 }
 
 // DownloadWithStateAndCheckpoints calls save after syncing a resumable partial.
@@ -72,8 +72,19 @@ func DownloadWithStateAndCheckpoints(
 	save, reset func(model.ResumeCheckpoint) error,
 	stagePublication func(model.PendingPublication) (bool, error),
 ) error {
+	return DownloadParallelWithStateAndCheckpoints(ctx, client, downloadDir, state, idleTimeout, publish, interval, save, reset, stagePublication, 1)
+}
+
+// DownloadParallelWithStateAndCheckpoints uses the same persistence callbacks
+// as a single stream, recording only fully verified intervals for parallel jobs.
+func DownloadParallelWithStateAndCheckpoints(
+	ctx context.Context, client *http.Client, downloadDir string, state *model.DownloadState,
+	idleTimeout time.Duration, publish func(model.ProgressSnapshot), interval time.Duration,
+	save, reset func(model.ResumeCheckpoint) error,
+	stagePublication func(model.PendingPublication) (bool, error), workers int,
+) error {
 	return downloadWithStateAndCheckpoints(ctx, client, downloadDir, state, idleTimeout, publish,
-		&checkpointOptions{interval: interval, save: save, reset: reset, stagePublication: stagePublication})
+		&checkpointOptions{interval: interval, save: save, reset: reset, stagePublication: stagePublication}, workers)
 }
 
 type Progress struct {
@@ -97,6 +108,19 @@ type checkpointOptions struct {
 	stagePublication func(model.PendingPublication) (bool, error)
 }
 
+func saveSyncedCheckpoint(parent *os.Root, file *os.File, checkpoint model.ResumeCheckpoint, options *checkpointOptions) error {
+	if err := fsstate.SyncFile(file); err != nil {
+		return fmt.Errorf("sync partial for checkpoint: %w", err)
+	}
+	if err := fsstate.SyncRoot(parent); err != nil {
+		return fmt.Errorf("sync partial directory for checkpoint: %w", err)
+	}
+	if err := options.save(checkpoint); err != nil {
+		return fmt.Errorf("save checkpoint: %w", err)
+	}
+	return nil
+}
+
 func newCheckpointHook(parent *os.Root, file *os.File, template model.ResumeCheckpoint, options checkpointOptions) func(int64) error {
 	lastCheckpoint := time.Now()
 	return func(written int64) error {
@@ -107,16 +131,10 @@ func newCheckpointHook(parent *os.Root, file *os.File, template model.ResumeChec
 			// A range resume needs bytes left to request.
 			return nil
 		}
-		if err := fsstate.SyncFile(file); err != nil {
-			return fmt.Errorf("sync partial for checkpoint: %w", err)
-		}
-		if err := fsstate.SyncRoot(parent); err != nil {
-			return fmt.Errorf("sync partial directory for checkpoint: %w", err)
-		}
 		checkpoint := template
 		checkpoint.WrittenBytes = written
-		if err := options.save(checkpoint); err != nil {
-			return fmt.Errorf("save checkpoint: %w", err)
+		if err := saveSyncedCheckpoint(parent, file, checkpoint, &options); err != nil {
+			return err
 		}
 		lastCheckpoint = time.Now()
 		return nil

@@ -1,6 +1,6 @@
 # Go Download Manager — Backend Development Roadmap
 
-Milestones 0–7 are complete. The engine streams downloads to disk and reports synchronized progress. The manager schedules jobs in FIFO order, limits concurrent transfers, supports cancellation and pause/resume, and persists jobs for restart recovery. Clients can control downloads, remove finished records, and stream progress and lifecycle events through the authenticated loopback API.
+Milestones 0–8 are complete. The engine streams downloads to disk and reports synchronized progress. The manager schedules jobs in FIFO order, limits concurrent transfers, supports cancellation and pause/resume, and persists jobs for restart recovery. Clients can control downloads, remove finished records, and stream progress and lifecycle events through the authenticated loopback API.
 
 The goal is a reliable local download manager that a separate frontend can control. Build correctness and recovery first, then improve throughput and add advanced features.
 
@@ -10,7 +10,7 @@ The goal is a reliable local download manager that a separate frontend can contr
 
 **Working style:** the user is learning Go and generally wants to write the code themselves. Explain one manageable next step, review their changes, and help interpret errors. Implement changes directly when the user explicitly asks to do so.
 
-**Immediate next step.** For optional Milestone 8, define when a server supports safe parallel range downloads.
+**Immediate next step.** Review the [release checks](#12-testing-and-release-checks) for the intended platforms. Parallel downloads are opt-in through `-parallel-workers`.
 
 Important context to preserve:
 
@@ -27,7 +27,7 @@ Important context to preserve:
 
 Suggested opening message for the next chat:
 
-> Read Backend/README.md and inspect the current code. Milestone 7 is complete. Guide me through checking whether a download is eligible for parallel ranges.
+> Read Backend/README.md and inspect the current code. Milestone 8 is complete. Guide me through the release checks.
 
 ## Current progress and next session
 
@@ -78,7 +78,11 @@ Suggested opening message for the next chat:
 - [x] Verify an optional expected SHA-256 digest before publication and during recovery.
 - [x] Keep request credentials out of errors, logs, and frontend events and restrict access to snapshots.
 - [x] Limit redirect chains to 10 requests, validate rewritten targets, and configure private-network access.
-- [ ] **Next.** Define eligibility for optional parallel range downloads.
+- [x] Probe for range support, validate worker responses, and assemble disjoint ranges in a shared partial file.
+- [x] Save completed intervals, resume missing ranges after restart, and fall back to a fresh stream when the validator changes.
+- [x] Verify that missing, duplicate, overlapping, and invalid ranges cannot produce a corrupt final file in the integration tests.
+- [x] Compare single-stream and parallel throughput with local unpaced and per-request paced servers.
+- [x] Milestone 8 — optional parallel range downloads.
 
 The transfer timeout is distinct from the server's keep-alive timeout. Each response body read has a timer; a blocked read cancels the download's child context with `ErrTransferIdleTimeout`. The parent context remains active. The timer runs while waiting on the network reader, not while writing the received bytes to disk.
 
@@ -119,6 +123,7 @@ Configuration uses command-line flags; run `go run ./cmd/downloader -help` for a
 | `-max-queued` | `100` | Maximum number of jobs waiting in the FIFO queue |
 | `-max-conns` | `8` | Maximum outbound HTTP connections across all hosts, including connections being opened, in use, or idle |
 | `-max-conns-per-host` | `2` | Maximum outbound HTTP connections per host, including connections being opened, in use, or idle |
+| `-parallel-workers` | `1` | Maximum range workers per download, from 1 to 16. Values above 1 enable the range probe. Connection limits still apply. |
 | `-max-retries` | `3` | Automatic retries per download. Use `0` to disable them. |
 | `-retry-initial-delay` | `1s` | Initial backoff before jitter |
 | `-retry-max-delay` | `30s` | Maximum delay, including `Retry-After`. Must be at least the initial delay. |
@@ -337,7 +342,7 @@ The first release should support:
 - Safe filenames, temporary files, and clear error messages.
 - A local API for the frontend.
 
-Defer torrents, FTP, browser extensions, scheduled downloads, cloud synchronization, and media extraction until the core is stable. Parallel range downloading is a later milestone rather than a requirement for the first working version.
+Defer torrents, FTP, browser extensions, scheduled downloads, cloud synchronization, and media extraction until the core is stable. Parallel range downloading is available through `-parallel-workers` and defaults to one stream.
 
 Assume a single local user and a backend bound to loopback. Serving remote users requires a separate authentication, authorization, and deployment design.
 
@@ -548,7 +553,7 @@ The tests cover a real range-capable HTTP server, byte-zero fallbacks, changed v
 
 Version 1 of `jobs.json` stores job IDs, source URLs, destinations, lifecycle states, timestamps, resume checkpoints, pending publications, and FIFO queue order. The store syncs and closes a temporary file in the metadata directory before replacing the previous snapshot.
 
-- Startup validates the version, job IDs, statuses, and queue consistency. Jobs saved as `downloading` or `pausing` come back as `paused`. Recovery keeps a checkpoint when a regular partial contains at least the saved byte count. A missing or shorter partial resets progress to zero.
+- Startup validates the version, job IDs, statuses, and queue consistency. Jobs saved as `downloading` or `pausing` come back as `paused`. Recovery checks that a regular partial reaches the saved offset for a single stream or the end of every completed range for a parallel transfer. A missing or shorter partial resets progress to zero.
 - Startup leaves extra bytes on disk. After a valid `206`, the engine trims those bytes from the opened partial before appending. If the final destination already exists, the engine stops before changing the partial because the two paths may be hard links to the same file.
 - The manager saves enqueue, claim, resume, cancellation, and worker outcomes, including a completed pause. A write failure before snapshot replacement rolls back a queue change. A sync failure after replacement reports that the new snapshot is visible and retains any partial file either version may need.
 - For a full response with a usable resume validator or a validated ranged response, the manager attempts a checkpoint on the first successful write after `-checkpoint-interval` has elapsed since the transfer started or the last attempt finished. The engine syncs the partial and its directory before saving the offset. A periodic save failure is logged and the transfer continues.
@@ -626,19 +631,31 @@ The local backend allows localhost and private networks by default. With `-allow
 
 **Complete when:** retries terminate predictably, resource usage stays bounded under load, and corruption is detected when an expected digest is supplied.
 
-## 11. Milestone 8 — Optional parallel range downloads
+## 11. Milestone 8 — Optional parallel range downloads (complete)
 
-Only begin this milestone after single-stream resume and recovery are reliable.
+Set `-parallel-workers=2` to try parallel downloads. The engine probes with a one-byte GET and requires a known file size, identity encoding, and a usable validator. It writes each range directly into the shared partial file.
 
-- Require a known size, demonstrated range support, and a stable representation validator.
-- Divide the file into non-overlapping byte intervals and use a small configurable connection limit.
-- Validate every response's status, `Content-Range`, validator, and byte count.
-- Write disjoint ranges with `WriteAt`, or use separate chunk files with a verified assembly step.
-- Persist completed intervals; file size alone cannot prove all chunks are present, especially after preallocation.
-- When a worker detects changed content or ignored ranges, cancel and join all chunk workers before safely restarting as a single stream.
-- Verify full coverage and optional checksum before final publication.
+The manager saves the original range count and a mask of completed intervals. It attempts a periodic checkpoint when a worker finishes a verified range after the checkpoint interval has elapsed. Pause and graceful shutdown save the verified intervals immediately. After restart, the engine checks the final URL, total size, and validator before requesting only missing intervals. Changing the worker limit preserves the original interval boundaries when parallel mode stays enabled.
 
-**Complete when:** out-of-order chunks assemble correctly, interrupted chunks recover, and integration tests detect missing, duplicate, overlapping, and invalid ranges. Benchmark against single-stream transfers before enabling this by default.
+Workers check the status, `Content-Range`, validator, and actual byte count. When the server ignores a range or returns inconsistent range headers, the coordinator cancels the other workers, waits for them to exit, and starts a fresh single-stream download. A short or oversized body fails the transfer. Publication requires full interval coverage and a matching SHA-256 digest when supplied.
+
+The [download integration tests](internal/download/parallel_download_test.go) cover out-of-order writes, missing and duplicate ranges, gaps, overlaps, invalid bounds, and failed fallback. The [manager recovery test](internal/manager/parallel_test.go) interrupts a worker mid-range, reopens the job with a different worker limit, and verifies that resume overwrites unverified bytes and retains the completed range.
+
+Run both [parallel benchmarks](internal/download/download_bench_test.go) from `Backend/`.
+
+```sh
+go test -run '^$' -bench '^BenchmarkDownloadParallel(Paced)?$' -benchtime=3x -count=3 ./internal/download
+```
+
+The table shows median throughput from three runs of three 16 MiB downloads per worker count on an Apple M5. Each benchmark checks that parallel transfers receive one `206` response for the probe and one for each worker.
+
+| Workers | Local server | Local server with per-request pacing |
+| ---: | ---: | ---: |
+| 1 | 2,557 MB/s | 27.49 MB/s |
+| 2 | 3,477 MB/s | 54.90 MB/s |
+| 4 | 3,568 MB/s | 105.84 MB/s |
+
+The paced server delays each 32 KiB read by 1 ms independently for each request. A shared bandwidth limit can reduce the benefit of additional workers. The default remains one worker.
 
 ## 12. Testing and release checks
 

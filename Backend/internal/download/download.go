@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -20,13 +21,16 @@ import (
 
 func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string,
 	idleTimeout time.Duration, onProgress func(Progress), requestIdentity bool, onPaused func(model.ResumeCheckpoint) error,
-	checkpoint *model.ResumeCheckpoint, options *checkpointOptions, expectedSHA256 *model.SHA256Digest,
+	checkpoint *model.ResumeCheckpoint, options *checkpointOptions, expectedSHA256 *model.SHA256Digest, parallelWorkers int,
 ) error {
 	if ctx == nil {
 		return failure(KindValidation, "validate context", safeDetail("context is required"))
 	}
 	if idleTimeout <= 0 {
 		return failure(KindValidation, "validate idle timeout", safeDetail("transfer idle timeout must be positive"))
+	}
+	if parallelWorkers < 1 || parallelWorkers > model.MaxParallelRanges {
+		return failure(KindValidation, "validate worker count", safeDetail(fmt.Sprintf("workers must be between 1 and %d", model.MaxParallelRanges)))
 	}
 	if options != nil && (options.interval <= 0 || options.save == nil) {
 		return failure(KindValidation, "validate checkpoint options", safeDetail("checkpointing requires a positive interval and a save callback"))
@@ -171,7 +175,7 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 			return response, nil
 		}
 		if downloadCtx.Err() != nil {
-			return nil, stopBeforePartial(downloadCtx, "request download", err)
+			return nil, err
 		}
 		var classified *Error
 		if errors.As(err, &classified) {
@@ -180,8 +184,54 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		return nil, networkFailure("request download", err)
 	}
 	setRequestEncodingAndRange(request)
+	parallelResume := checkpoint != nil && checkpoint.RangeCount != 0
+	if parallelWorkers > 1 && (checkpoint == nil || checkpoint.WrittenBytes == 0 || parallelResume) {
+		total, validator, eligible, err := probeParallelRange(request, get, idleTimeout)
+		if downloadCtx.Err() != nil {
+			return stopBeforePartial(downloadCtx, "probe parallel download", err)
+		}
+		if err != nil {
+			return err
+		}
+		if eligible {
+			// The probe resolved redirects. Workers must all use that same resource.
+			workerRequest, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, effectiveURL, nil)
+			if err != nil {
+				return failure(KindValidation, "create parallel request", err)
+			}
+			workerClient := *client
+			workerClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+			transfer := parallelTransfer{
+				request: workerRequest, client: &workerClient, parent: parent, options: options,
+				idleTimeout: idleTimeout, onProgress: onProgress,
+				checkpoint: model.ResumeCheckpoint{
+					TotalBytes: total, TotalKnown: true, IfRange: validator, ResponseURL: effectiveURL,
+					RangeCount: uint8(min(total, int64(parallelWorkers))),
+				},
+			}
+			err = transfer.run(destination, parallelWorkers, checkpoint, onPaused, expectedSHA256)
+			if !errors.Is(err, errRangeFallback) {
+				return err
+			}
+		}
+		// Start a fresh GET from the original URL after an unsupported probe or range.
+		effectiveURL = request.URL.String()
+	}
+	if parallelResume {
+		// An old range plan cannot be used as a single-stream offset.
+		if err := options.resetParallelCheckpoint(checkpoint.PartialPath); err != nil {
+			return err
+		}
+		discardPrevious()
+		checkpoint = nil
+	}
 	response, err := get(request)
 	if err != nil {
+		if downloadCtx.Err() != nil {
+			return stopBeforePartial(downloadCtx, "request download", err)
+		}
 		return err
 	}
 	defer func() {
@@ -212,6 +262,9 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		effectiveURL = freshRequest.URL.String()
 		response, err = get(freshRequest)
 		if err != nil {
+			if downloadCtx.Err() != nil {
+				return stopBeforePartial(downloadCtx, "request download", err)
+			}
 			return err
 		}
 	}
@@ -222,10 +275,9 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		})
 	}
 
-	tempName := partialFilenamePrefix + rand.Text() + partialFilenameSuffix
-	tempFile, err := parent.OpenFile(tempName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	tempName, tempFile, err := createPartial(parent)
 	if err != nil {
-		return failure(KindFilesystem, "create partial file", err)
+		return err
 	}
 	keepPartial := false
 	defer func() {
@@ -311,6 +363,15 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	return nil
 }
 
+func createPartial(parent *os.Root) (string, *os.File, error) {
+	name := partialFilenamePrefix + rand.Text() + partialFilenameSuffix
+	file, err := parent.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", nil, failure(KindFilesystem, "create partial file", err)
+	}
+	return name, file, nil
+}
+
 func syncAndClosePausedPartial(parent *os.Root, file *os.File, closeFile func() error) error {
 	syncErr := fsstate.SyncFile(file)
 	if syncErr == nil {
@@ -336,7 +397,7 @@ func Download(ctx context.Context, client *http.Client, sourceURL, downloadDir, 
 // synchronously after each write that accepts bytes. A progress update can
 // precede a transfer failure, so use the returned error to determine success.
 func DownloadWithProgress(ctx context.Context, client *http.Client, sourceURL, downloadDir, destination string, idleTimeout time.Duration, onProgress func(Progress)) error {
-	return downloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, onProgress, false, nil, nil, nil, nil)
+	return downloadWithProgress(ctx, client, sourceURL, downloadDir, destination, idleTimeout, onProgress, false, nil, nil, nil, nil, 1)
 }
 
 // ValidateURL checks the syntax of an HTTP or HTTPS download URL.
