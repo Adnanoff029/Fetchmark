@@ -178,6 +178,7 @@ func (m *Manager) snapshotLocked() store.Snapshot {
 			ID:             job.ID,
 			SourceURL:      job.SourceURL,
 			Destination:    job.Destination,
+			AutoName:       job.AutoName,
 			ExpectedSHA256: job.ExpectedSHA256,
 			Status:         job.Status,
 			CreatedAt:      job.CreatedAt,

@@ -44,8 +44,9 @@ func (d testDownloads) List() []model.Download {
 	})
 }
 
-func (d testDownloads) EnqueueWithSHA256(id, sourceURL, destination string, expected *model.SHA256Digest) error {
-	d[id] = model.Download{ID: id, SourceURL: sourceURL, Destination: destination, ExpectedSHA256: expected, Status: model.StatusQueued}
+func (d testDownloads) EnqueueDownload(job model.Download) error {
+	job.Status = model.StatusQueued
+	d[job.ID] = job
 	return nil
 }
 

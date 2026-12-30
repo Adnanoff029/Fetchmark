@@ -11,20 +11,17 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
 	"github.com/Adnanoff029/Downloader/internal/api"
 	"github.com/Adnanoff029/Downloader/internal/config"
-	"github.com/Adnanoff029/Downloader/internal/download"
-	"github.com/Adnanoff029/Downloader/internal/manager"
-	"github.com/Adnanoff029/Downloader/internal/store"
+	"github.com/Adnanoff029/Downloader/internal/engine"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	// The HTTP transport can log raw response bytes through the standard logger.
-	log.SetOutput(httpDiagnostics{logger, "HTTP client diagnostic"})
+	log.SetOutput(engine.HTTPDiagnostics{Logger: logger, Message: "HTTP client diagnostic"})
 	cfg, err := config.Load(os.Args[1:], os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return
@@ -42,55 +39,15 @@ func main() {
 	}
 }
 
-// net/http diagnostics can include raw request or response data. Keep the
-// source of the diagnostic without copying the untrusted text into the log.
-type httpDiagnostics struct {
-	logger  *slog.Logger
-	message string
-}
-
-func (d httpDiagnostics) Write(p []byte) (int, error) {
-	d.logger.Error(d.message)
-	return len(p), nil
-}
-
-func newDownloadClient(cfg config.Config) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxConnsPerHost = cfg.MaxConnsPerHost
-	limit := cfg.MaxConns
-	if limit == 0 {
-		limit = config.DefaultConfig().MaxConns
-	}
-	// Keep each slot to one socket even for dual-stack hosts.
-	dialer := &net.Dialer{
-		Timeout:       cfg.ConnectTimeout,
-		KeepAlive:     cfg.TCPKeepAlive,
-		FallbackDelay: -1,
-	}
-	if !cfg.AllowPrivateNetwork {
-		// A proxy could resolve or connect to a different address on our behalf.
-		transport.Proxy = nil
-		dialer.Control = download.CheckPublicAddress
-	}
-	transport.DialContext = (&limitedDialer{
-		slots:     make(chan struct{}, limit),
-		transport: transport,
-		dial:      dialer.DialContext,
-	}).dialContext
-	transport.TLSHandshakeTimeout = cfg.TLSHandshakeTimeout
-	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
-	return &http.Client{Transport: transport}
-}
-
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err := cfg.PrepareDirectories(); err != nil {
 		return err
 	}
 
-	client := newDownloadClient(cfg)
+	client := engine.NewClient(cfg)
 	defer client.CloseIdleConnections()
 
-	downloads, err := loadDownloadManager(cfg, client)
+	downloads, err := engine.Open(cfg, client)
 	if err != nil {
 		return err
 	}
@@ -114,7 +71,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 		MaxHeaderBytes:    cfg.MaxHeaderBytes,
-		ErrorLog:          log.New(httpDiagnostics{logger, "HTTP server diagnostic"}, "", 0),
+		ErrorLog:          log.New(engine.HTTPDiagnostics{Logger: logger, Message: "HTTP server diagnostic"}, "", 0),
 	}
 	server.RegisterOnShutdown(downloads.CloseSubscriptions)
 	logger.Info("backend starting",
@@ -142,33 +99,6 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		"shutdown_timeout", cfg.ShutdownTimeout.String(),
 	)
 	return serve(ctx, server, listener, cfg, logger)
-}
-
-func loadDownloadManager(cfg config.Config, client *http.Client) (*manager.Manager, error) {
-	path := filepath.Join(cfg.MetadataDir, store.SnapshotFilename)
-	downloads, err := manager.OpenPersistentManager(path, cfg.MaxActive, client, cfg.DownloadDir, cfg.TransferIdleTimeout, cfg.CheckpointInterval)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.MaxQueued != 0 {
-		if err := downloads.ConfigureQueueLimit(cfg.MaxQueued); err != nil {
-			downloads.Shutdown()
-			return nil, err
-		}
-	}
-	if cfg.ParallelWorkers != 0 {
-		if err := downloads.ConfigureParallelWorkers(cfg.ParallelWorkers); err != nil {
-			downloads.Shutdown()
-			return nil, err
-		}
-	}
-	if cfg.Retry != (config.RetryPolicy{}) {
-		if err := downloads.ConfigureRetries(cfg.Retry); err != nil {
-			downloads.Shutdown()
-			return nil, err
-		}
-	}
-	return downloads, nil
 }
 
 func serve(ctx context.Context, server *http.Server, listener net.Listener, cfg config.Config, logger *slog.Logger) error {

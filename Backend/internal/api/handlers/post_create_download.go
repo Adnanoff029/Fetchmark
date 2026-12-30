@@ -1,16 +1,14 @@
 package handlers
 
 import (
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 
-	"github.com/Adnanoff029/Downloader/internal/download"
+	"github.com/Adnanoff029/Downloader/internal/engine"
 	"github.com/Adnanoff029/Downloader/internal/manager"
-	"github.com/Adnanoff029/Downloader/internal/model"
 )
 
 type createDownloadRequest struct {
@@ -35,24 +33,21 @@ func (h *Handler) CreateDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := download.ValidateURL(req.SourceURL); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_url", err.Error())
-		return
-	}
-	if err := download.ValidateDestination(req.Destination); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_destination", err.Error())
-		return
-	}
-
-	var expected *model.SHA256Digest
+	submission := engine.Submission{SourceURL: req.SourceURL, Destination: req.Destination}
 	if req.ExpectedSHA256 != nil {
-		if err := json.Unmarshal(req.ExpectedSHA256, &expected); err != nil || expected == nil {
-			WriteError(w, http.StatusBadRequest, "invalid_sha256", model.ErrInvalidSHA256.Error())
+		var checksum string
+		if err := json.Unmarshal(req.ExpectedSHA256, &checksum); err != nil {
+			checksum = ""
+		}
+		submission.ExpectedSHA256 = &checksum
+	}
+	id, err := engine.Submit(h.downloads, submission)
+	if err != nil {
+		var invalid *engine.ValidationError
+		if errors.As(err, &invalid) {
+			WriteError(w, http.StatusBadRequest, invalid.Code, invalid.Error())
 			return
 		}
-	}
-	id := rand.Text()
-	if err := h.downloads.EnqueueWithSHA256(id, req.SourceURL, req.Destination, expected); err != nil {
 		if errors.Is(err, manager.ErrQueueFull) {
 			WriteError(w, http.StatusServiceUnavailable, "queue_full", "Download queue is full")
 			return

@@ -46,6 +46,14 @@ func (s *DownloadState) Snapshot() Download {
 	return snapshot
 }
 
+// SetDestination records the resolved filename before partial data is written.
+func (s *DownloadState) SetDestination(destination string, autoName bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.download.Destination = destination
+	s.download.AutoName = autoName
+}
+
 func (s *DownloadState) UpdateProgress(downloadedBytes int64, totalBytes *int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

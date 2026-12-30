@@ -25,6 +25,7 @@ type JobRecord struct {
 	ID                 string              `json:"id"`
 	SourceURL          string              `json:"source_url"`
 	Destination        string              `json:"destination"`
+	AutoName           bool                `json:"auto_name,omitempty"`
 	ExpectedSHA256     *model.SHA256Digest `json:"expected_sha256,omitempty"`
 	Status             model.Status        `json:"status"`
 	CreatedAt          time.Time           `json:"created_at"`

@@ -1,0 +1,94 @@
+name: Publish Downloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'New version (for example v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: Frontend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Use a version such as v0.1.0"
+            exit 1
+          fi
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: Frontend/go.mod
+          cache-dependency-path: Frontend/go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: Frontend/frontend/package-lock.json
+      - name: Install Wails
+        run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build and check the app
+        run: |
+          mkdir -p frontend/dist
+          touch frontend/dist/index.html
+          npm ci --prefix frontend
+          wails3 task darwin:package:universal BIN_DIR=bin/macos
+          npm --prefix frontend run check
+          go test ./...
+          (cd ../Backend && go test ./...)
+      - name: Package for Mac, Windows and Linux
+        env:
+          GIT_COMMITTER_NAME: ${{ github.repository_owner }}
+          GIT_COMMITTER_EMAIL: ${{ github.repository_owner }}@users.noreply.github.com
+        run: |
+          mkdir -p release
+          ditto bin/macos/downloader.app "$RUNNER_TEMP/Downloader.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/Downloader.app"
+          ditto -c -k --keepParent "$RUNNER_TEMP/Downloader.app" release/Downloader-macOS.zip
+          wails3 task windows:build ARCH=amd64
+          cp bin/downloader.exe release/Downloader.exe
+          GOARCH=amd64 wails3 task linux:create:deb ARCH=amd64 EXTRA_TAGS=purego
+          cp bin/downloader.deb release/Downloader-linux-amd64.deb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: downloader-apps
+          path: Frontend/release/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: downloader-apps
+          path: release
+      - name: Publish the three downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "$VERSION" \
+            --target "$GITHUB_SHA" --latest --title "Downloader $VERSION" \
+            --notes "Download the file for your computer below. See the [installation guide](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md) for help." \
+            release/Downloader-macOS.zip \
+            release/Downloader.exe \
+            release/Downloader-linux-amd64.deb

@@ -7,6 +7,7 @@ import (
 	"path"
 	"time"
 
+	"github.com/Adnanoff029/Downloader/internal/engine"
 	"github.com/Adnanoff029/Downloader/internal/manager"
 	"github.com/Adnanoff029/Downloader/internal/model"
 )
@@ -20,7 +21,7 @@ const (
 )
 
 type DownloadJobs interface {
-	EnqueueWithSHA256(id, sourceURL, destination string, expected *model.SHA256Digest) error
+	engine.Enqueuer
 	Get(id string) (model.Download, bool)
 	List() []model.Download
 	Pause(id string) error

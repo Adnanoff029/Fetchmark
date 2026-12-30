@@ -72,7 +72,7 @@ func DownloadWithStateAndCheckpoints(
 	save, reset func(model.ResumeCheckpoint) error,
 	stagePublication func(model.PendingPublication) (bool, error),
 ) error {
-	return DownloadParallelWithStateAndCheckpoints(ctx, client, downloadDir, state, idleTimeout, publish, interval, save, reset, stagePublication, 1)
+	return DownloadParallelWithStateAndCheckpoints(ctx, client, downloadDir, state, idleTimeout, publish, interval, save, reset, stagePublication, 1, nil)
 }
 
 // DownloadParallelWithStateAndCheckpoints uses the same persistence callbacks
@@ -82,9 +82,10 @@ func DownloadParallelWithStateAndCheckpoints(
 	idleTimeout time.Duration, publish func(model.ProgressSnapshot), interval time.Duration,
 	save, reset func(model.ResumeCheckpoint) error,
 	stagePublication func(model.PendingPublication) (bool, error), workers int,
+	resolveName func(string) (string, error),
 ) error {
 	return downloadWithStateAndCheckpoints(ctx, client, downloadDir, state, idleTimeout, publish,
-		&checkpointOptions{interval: interval, save: save, reset: reset, stagePublication: stagePublication}, workers)
+		&checkpointOptions{interval: interval, save: save, reset: reset, stagePublication: stagePublication, resolveName: resolveName}, workers)
 }
 
 type Progress struct {
@@ -101,6 +102,7 @@ type progressWriter struct {
 }
 
 type checkpointOptions struct {
+	resolveName      func(string) (string, error)
 	interval         time.Duration
 	hasCheckpoint    func(string) bool
 	save             func(model.ResumeCheckpoint) error

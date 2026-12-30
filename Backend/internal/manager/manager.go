@@ -97,14 +97,19 @@ func (m *Manager) Enqueue(id, sourceURL, destination string) error {
 
 // EnqueueWithSHA256 verifies the entire file against expected before publication when supplied.
 func (m *Manager) EnqueueWithSHA256(id, sourceURL, destination string, expected *model.SHA256Digest) error {
-	if err := m.enqueue(id, sourceURL, destination, expected); err != nil {
+	return m.EnqueueDownload(model.Download{ID: id, SourceURL: sourceURL, Destination: destination, ExpectedSHA256: expected})
+}
+
+func (m *Manager) EnqueueDownload(job model.Download) error {
+	if err := m.enqueue(job); err != nil {
 		return err
 	}
 	m.startAvailable()
 	return nil
 }
 
-func (m *Manager) enqueue(id, sourceURL, destination string, expected *model.SHA256Digest) error {
+func (m *Manager) enqueue(job model.Download) error {
+	id := job.ID
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
@@ -119,18 +124,11 @@ func (m *Manager) enqueue(id, sourceURL, destination string, expected *model.SHA
 		return ErrQueueFull
 	}
 	now := time.Now()
-	m.registry[id] = model.NewDownloadState(
-		model.Download{
-			ID:              id,
-			SourceURL:       sourceURL,
-			Destination:     destination,
-			ExpectedSHA256:  expected,
-			Status:          model.StatusQueued,
-			DownloadedBytes: 0,
-			CreatedAt:       now,
-			UpdatedAt:       now,
-		},
-	)
+	m.registry[id] = model.NewDownloadState(model.Download{
+		ID: id, SourceURL: job.SourceURL, Destination: job.Destination,
+		ExpectedSHA256: job.ExpectedSHA256, AutoName: job.AutoName,
+		Status: model.StatusQueued, CreatedAt: now, UpdatedAt: now,
+	})
 	m.queue = append(m.queue, id)
 	if err := m.saveLocked(); err != nil {
 		if store.WasReplaced(err) {
@@ -264,8 +262,14 @@ func (m *Manager) run(ctx context.Context, state *model.DownloadState) {
 		m.mu.Lock()
 		workers := m.parallelWorkers
 		m.mu.Unlock()
+		var resolveName func(string) (string, error)
+		if startingJob.AutoName {
+			resolveName = func(name string) (string, error) {
+				return m.resolveName(state, name)
+			}
+		}
 		err = download.DownloadParallelWithStateAndCheckpoints(ctx, m.client, m.downloadDir, state, m.idleTimeout, publishProgress,
-			m.checkpointInterval, saveCheckpoint, resetCheckpoint, stagePublication, workers)
+			m.checkpointInterval, saveCheckpoint, resetCheckpoint, stagePublication, workers, resolveName)
 	}
 	status := model.StatusCompleted
 	if err != nil {
@@ -320,6 +324,8 @@ func (m *Manager) run(ctx context.Context, state *model.DownloadState) {
 		slog.Error("could not persist download outcome", "download", id, "error", saveErr)
 	}
 	if !paused && status != model.StatusRetryWait {
+		// A response may have supplied the final name after the worker started.
+		startingJob.Destination = job.Destination
 		m.cleanupFinishedTransfer(startingJob, status, publication, staged, transitionErr == nil && saveErr == nil)
 		if !staged && transitionErr == nil && saveErr == nil && job.Checkpoint != nil &&
 			(startingJob.Checkpoint == nil || startingJob.Checkpoint.PartialPath != job.Checkpoint.PartialPath) {

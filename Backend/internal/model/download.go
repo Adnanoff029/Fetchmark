@@ -26,6 +26,7 @@ type Download struct {
 	ID              string
 	SourceURL       string
 	Destination     string
+	AutoName        bool
 	ExpectedSHA256  *SHA256Digest
 	Status          Status
 	DownloadedBytes int64

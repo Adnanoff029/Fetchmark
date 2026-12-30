@@ -186,7 +186,14 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	setRequestEncodingAndRange(request)
 	parallelResume := checkpoint != nil && checkpoint.RangeCount != 0
 	if parallelWorkers > 1 && (checkpoint == nil || checkpoint.WrittenBytes == 0 || parallelResume) {
-		total, validator, eligible, err := probeParallelRange(request, get, idleTimeout)
+		var probeHeader http.Header
+		total, validator, eligible, err := probeParallelRange(request, func(req *http.Request) (*http.Response, error) {
+			response, err := get(req)
+			if err == nil {
+				probeHeader = response.Header
+			}
+			return response, err
+		}, idleTimeout)
 		if downloadCtx.Err() != nil {
 			return stopBeforePartial(downloadCtx, "probe parallel download", err)
 		}
@@ -194,6 +201,14 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 			return err
 		}
 		if eligible {
+			if options != nil && options.resolveName != nil {
+				name, _ := responseFilename(probeHeader, effectiveURL, nil)
+				destination, err = options.resolveName(name)
+				if err != nil {
+					return stopBeforePartial(downloadCtx, "save filename", failure(KindFilesystem, "save filename", err))
+				}
+				options.resolveName = nil
+			}
 			// The probe resolved redirects. Workers must all use that same resource.
 			workerRequest, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, effectiveURL, nil)
 			if err != nil {
@@ -275,6 +290,19 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 		})
 	}
 
+	var reader io.Reader = &idleReader{reader: response.Body, timeout: idleTimeout, cancel: cancel}
+	if options != nil && options.resolveName != nil {
+		var name string
+		name, reader = responseFilename(response.Header, effectiveURL, reader)
+		if downloadCtx.Err() != nil {
+			return stopBeforePartial(downloadCtx, "read file type", nil)
+		}
+		destination, err = options.resolveName(name)
+		if err != nil {
+			return stopBeforePartial(downloadCtx, "save filename", failure(KindFilesystem, "save filename", err))
+		}
+	}
+
 	tempName, tempFile, err := createPartial(parent)
 	if err != nil {
 		return err
@@ -287,12 +315,6 @@ func downloadWithProgress(ctx context.Context, client *http.Client, sourceURL, d
 	}()
 	if err := checkDiskSpace(tempFile, response.ContentLength); err != nil {
 		return errors.Join(err, tempFile.Close())
-	}
-
-	reader := &idleReader{
-		reader:  response.Body,
-		timeout: idleTimeout,
-		cancel:  cancel,
 	}
 
 	partialPath := filepath.Join(filepath.Dir(destination), tempName)
