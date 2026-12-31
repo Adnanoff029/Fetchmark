@@ -72,9 +72,9 @@ The desktop module uses a local replacement for `../Backend`. The shared [engine
 
 ### Publish a GitHub release
 
-Push the project, including [the release workflow](../.github/workflows/release.yml), to the default branch of `Adnanoff029/Downloader`. On GitHub, open **Actions → Publish Downloader → Run workflow**, select the default branch, and enter a new version such as `v0.1.0`. Click **Run workflow** to start the build and publish the release.
+Push the project, including [the release workflow](../.github/workflows/release.yml), to the default branch of `Adnanoff029/Fetchmark`. On GitHub, open [Publish Downloader](https://github.com/Adnanoff029/Fetchmark/actions/workflows/release.yml), click **Run workflow**, select the default branch, and enter a new version such as `v0.1.0`. Click **Run workflow** to start the build and publish the release.
 
-The workflow tests the app, builds the three downloads, and creates a GitHub release for the selected commit. Once the run finishes, check the [latest release](https://github.com/Adnanoff029/Downloader/releases/latest) for `Downloader-macOS.zip`, `Downloader.exe`, and `Downloader-linux-amd64.deb`. The [installation guide](../README.md) links to these filenames. Use a new version for each release.
+The workflow tests the app, builds the three downloads, and creates a GitHub release for the selected commit. Once the run finishes, check the latest entry on [Fetchmark releases](https://github.com/Adnanoff029/Fetchmark/releases) for `Downloader-macOS.zip`, `Downloader.exe`, and `Downloader-linux-amd64.deb`. The [installation guide](../README.md) lists these filenames. Use a new version for each release.
 
 ## Backend integration
 

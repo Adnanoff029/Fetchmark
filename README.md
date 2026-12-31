@@ -4,15 +4,13 @@ Downloader saves files from web links to your computer. You can pause a download
 
 ## Install Downloader
 
-Choose the download for your computer below. Each link points to the latest published version. You only need one file.
+Open [Fetchmark releases](https://github.com/Adnanoff029/Fetchmark/releases). Under **Assets** for the latest release, download the file for your computer. If the page is empty, the first release is still pending.
 
 | Your computer | File to use |
 | --- | --- |
-| Mac with Apple silicon or an Intel processor | [Download for Mac](https://github.com/Adnanoff029/Downloader/releases/latest/download/Downloader-macOS.zip) |
-| Windows, 64-bit Intel or AMD | [Download for Windows](https://github.com/Adnanoff029/Downloader/releases/latest/download/Downloader.exe) |
-| Ubuntu 24.04 or Debian 13, 64-bit Intel or AMD | [Download for Linux](https://github.com/Adnanoff029/Downloader/releases/latest/download/Downloader-linux-amd64.deb) |
-
-You can also open [GitHub Releases](https://github.com/Adnanoff029/Downloader/releases) and choose your file under **Assets**. If the page is empty, the first version is still awaiting publication. GitHub's **Code → Download ZIP** and **Source code** links contain the project files for developers.
+| Mac with Apple silicon or an Intel processor | `Downloader-macOS.zip` |
+| Windows, 64-bit Intel or AMD | `Downloader.exe` |
+| Ubuntu 24.04 or Debian 13, 64-bit Intel or AMD | `Downloader-linux-amd64.deb` |
 
 ### Mac
 
