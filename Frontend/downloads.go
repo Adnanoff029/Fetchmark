@@ -68,7 +68,7 @@ func (s *Downloads) start(ctx context.Context) error {
 	if err != nil {
 		client.CloseIdleConnections()
 		if errors.Is(err, fsstate.ErrDirectoryInUse) {
-			return errors.New("Another process is using the download or data folder. Close it and reopen Downloader.")
+			return errors.New("Another process is using the download or data folder. Close it and reopen Fetchmark.")
 		}
 		return errors.New("Could not load download history. Check access to the application data folder.")
 	}
@@ -79,7 +79,7 @@ func (s *Downloads) start(ctx context.Context) error {
 	go s.forward(ctx, events, unsubscribe)
 	if err := jobs.StartQueued(); err != nil {
 		s.stop()
-		return errors.New("Could not start the saved queue. Check disk space and reopen Downloader.")
+		return errors.New("Could not start the saved queue. Check disk space and reopen Fetchmark.")
 	}
 	return nil
 }
@@ -145,7 +145,7 @@ func (s *Downloads) ready() error {
 		return s.startupErr
 	}
 	if s.jobs == nil {
-		return errors.New("Downloader is closing.")
+		return errors.New("Fetchmark is closing.")
 	}
 	return nil
 }
@@ -266,7 +266,7 @@ func actionError(err error) error {
 	case errors.Is(err, manager.ErrInvalidState):
 		return errors.New("The download changed. Check its current status and try again.")
 	case errors.Is(err, manager.ErrManagerClosed):
-		return errors.New("Downloader is closing.")
+		return errors.New("Fetchmark is closing.")
 	default:
 		return errors.New("Could not save the change. Check disk space and folder permissions.")
 	}

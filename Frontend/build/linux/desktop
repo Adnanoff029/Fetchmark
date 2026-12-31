@@ -1,13 +1,13 @@
 [Desktop Entry]
 Version=1.0
-Name=Downloader
+Name=Fetchmark
 Comment=Download manager
 # The Exec line includes %u to pass the URL to the application
-Exec=/usr/local/bin/downloader %u
+Exec=/usr/local/bin/fetchmark %u
 Terminal=false
 Type=Application
-Icon=downloader
+Icon=fetchmark
 Categories=Utility;
-StartupWMClass=downloader
+StartupWMClass=fetchmark
 
  

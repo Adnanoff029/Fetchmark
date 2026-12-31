@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"errors"
 	"log"
 	"log/slog"
 	"os"
@@ -44,8 +45,16 @@ func desktopConfig() (config.Config, error) {
 			data = local
 		}
 	}
-	cfg.DownloadDir = filepath.Join(home, "Downloads", "Downloader")
-	cfg.MetadataDir = filepath.Join(data, "Downloader")
+	// Existing snapshots reference partial files in the original download folder.
+	// Keep the two folders together when upgrading from Downloader.
+	folder := "Fetchmark"
+	if _, err := os.Stat(filepath.Join(data, "Downloader")); err == nil {
+		folder = "Downloader"
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return cfg, err
+	}
+	cfg.DownloadDir = filepath.Join(home, "Downloads", folder)
+	cfg.MetadataDir = filepath.Join(data, folder)
 	return cfg, nil
 }
 
@@ -58,7 +67,7 @@ func main() {
 	}
 	service := &Downloads{cfg: cfg}
 	app := application.New(application.Options{
-		Name:        "Downloader",
+		Name:        "Fetchmark",
 		Description: "Download manager",
 		Services:    []application.Service{application.NewService(service)},
 		Assets:      application.AssetOptions{Handler: application.AssetFileServerFS(assets)},
@@ -66,10 +75,10 @@ func main() {
 	})
 	service.app = app
 	app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title: "Downloader",
+		Title: "Fetchmark",
 		Width: 1024, Height: 690,
 		MinWidth: 650, MinHeight: 480,
-		BackgroundColour: application.NewRGB(248, 249, 247),
+		BackgroundColour: application.NewRGB(243, 247, 245),
 		URL:              "/",
 	})
 	if err := app.Run(); err != nil {

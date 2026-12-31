@@ -8,13 +8,13 @@
         AllowPromptForPassword="false">
     </Settings>
     <Installer
-        Path="downloader"
+        Path="fetchmark.exe"
         Arguments=""
-        InstallLocation="C:\Program Files\Adnanoff029\Downloader">
+        InstallLocation="C:\Program Files\Adnanoff029\Fetchmark">
     </Installer>
     <PackageInformation
-        PackageName="Downloader"
-        PackageDisplayName="Downloader"
+        PackageName="Fetchmark"
+        PackageDisplayName="Fetchmark"
         PublisherName="CN=Adnanoff029"
         PublisherDisplayName="Adnanoff029"
         Version="0.1.0.0"
@@ -25,10 +25,10 @@
         </Capabilities>
         <Applications>
             <Application
-                Id="com.adnanoff029.downloader"
+                Id="com.adnanoff029.fetchmark"
                 Description="Download manager"
-                DisplayName="Downloader"
-                ExecutableName="downloader"
+                DisplayName="Fetchmark"
+                ExecutableName="fetchmark.exe"
                 EntryPoint="Windows.FullTrustApplication">
                 
             </Application>
@@ -41,13 +41,13 @@
         </Dependencies>
         <Properties>
             <Framework>false</Framework>
-            <DisplayName>Downloader</DisplayName>
+            <DisplayName>Fetchmark</DisplayName>
             <PublisherDisplayName>Adnanoff029</PublisherDisplayName>
             <Description>Download manager</Description>
             <Logo>Assets\AppIcon.png</Logo>
         </Properties>
     </PackageInformation>
-    <SaveLocation PackagePath="downloader.msix" />
+    <SaveLocation PackagePath="fetchmark.msix" />
     <PackageIntegrity>
         <CertificatePath></CertificatePath>
     </PackageIntegrity>

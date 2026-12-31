@@ -19,9 +19,9 @@ Unicode true
 ####
 ## The following information is taken from the wails_tools.nsh file, but they can be overwritten here.
 ####
-## !define INFO_PROJECTNAME    "my-project" # Default "Downloader"
+## !define INFO_PROJECTNAME    "my-project" # Default "Fetchmark"
 ## !define INFO_COMPANYNAME    "Adnanoff029" # Default "Adnanoff029"
-## !define INFO_PRODUCTNAME    "Downloader" # Default "Downloader"
+## !define INFO_PRODUCTNAME    "Fetchmark" # Default "Fetchmark"
 ## !define INFO_PRODUCTVERSION "1.0.0"     # Default "0.1.0"
 ## !define INFO_COPYRIGHT      "(c) Now, Adnanoff029" # Default "© 2026, Adnanoff029"
 ###

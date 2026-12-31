@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { ArrowDownToLine, Check, Download, FolderOpen, Hash, Link2, LoaderCircle, Search, X } from '@lucide/svelte'
+  import { ArrowDownToLine, Check, Files, FolderOpen, Hash, Link2, LoaderCircle, Moon, Search, Sun, X } from '@lucide/svelte'
+  import { cubicOut } from 'svelte/easing'
+  import { prefersReducedMotion } from 'svelte/motion'
+  import { slide } from 'svelte/transition'
+  import logo from '../../build/linux/icons/128x128.png'
   import { Downloads } from '../bindings/github.com/Adnanoff029/Downloader/desktop'
   import DownloadRow from './DownloadRow.svelte'
   import { DownloadList, message } from './downloads.svelte'
@@ -9,6 +13,12 @@
 
   const list = new DownloadList()
   const filters = ['All', 'Active', 'Paused', 'History']
+  const systemTheme = window.matchMedia('(prefers-color-scheme: dark)')
+  let theme = $state<string | null>(null)
+  let systemDark = $state(systemTheme.matches)
+  let dark = $derived(theme ? theme === 'dark' : systemDark)
+  let themeLabel = $derived(dark ? 'Switch to light theme' : 'Switch to dark theme')
+  let expand = $derived({ duration: prefersReducedMotion.current ? 0 : 230, easing: cubicOut })
   let filter = $state('All')
   let query = $state('')
   let url = $state('')
@@ -29,7 +39,34 @@
   let active = $derived(list.rows.filter(row => row.group === 'Active'))
   let speed = $derived(active.reduce((sum, row) => sum + Math.max(0, row.progress?.bytesPerSecond ?? 0), 0))
 
-  onMount(() => list.connect())
+  onMount(() => {
+    try {
+      const saved = localStorage.getItem('fetchmark.theme')
+      if (saved === 'light' || saved === 'dark') theme = saved
+    } catch {
+      // The system theme still works when the webview blocks storage.
+    }
+    const updateTheme = () => systemDark = systemTheme.matches
+    systemTheme.addEventListener('change', updateTheme)
+    const disconnect = list.connect()
+    return () => {
+      systemTheme.removeEventListener('change', updateTheme)
+      disconnect()
+    }
+  })
+
+  function toggleTheme() {
+    theme = dark ? 'light' : 'dark'
+    try {
+      localStorage.setItem('fetchmark.theme', theme)
+    } catch {
+      // Keep the selection for this session.
+    }
+  }
+
+  $effect(() => {
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+  })
 
   function changeURL(value: string) {
     url = value
@@ -84,15 +121,22 @@
 <svelte:window onkeydown={shortcut} />
 
 <header>
-  <h1><span class="logo"><Download size={21} strokeWidth={2.4} /></span>Downloader</h1>
-  <button class="folder" onclick={openFolder} title="Open Downloads/Downloader">
-    <FolderOpen size={18} /> Open folder
-  </button>
+  <h1><img src={logo} alt="" width="40" height="40" />Fetchmark</h1>
+  <div class="tools">
+    <button class="icon-button theme" onclick={toggleTheme} title={themeLabel} aria-label={themeLabel}>
+      {#key dark}
+        <span>{#if dark}<Sun size={19} />{:else}<Moon size={19} />{/if}</span>
+      {/key}
+    </button>
+    <button class="folder" onclick={openFolder} title="Open download folder">
+      <FolderOpen size={18} /> Open folder
+    </button>
+  </div>
 </header>
 
 <main>
   <form onsubmit={submit}>
-    <div class="entry">
+    <div class={['entry', { filled: url.trim() }]}>
       <label class="field">
         <Link2 size={20} />
         <input bind:this={urlInput} type="url" placeholder="Paste a download URL" aria-label="Download URL"
@@ -110,7 +154,7 @@
       </button>
     </div>
     {#if url.trim()}
-      <div class="options">
+      <div class="options" transition:slide={expand}>
         <label class="field">
           <span>Save as</span>
           <input bind:value={filename} placeholder="Automatic from the download link"
@@ -128,7 +172,7 @@
         </button>
       </div>
       {#if showChecksum}
-        <label class="field digest">
+        <label class="field digest" transition:slide={expand}>
           <span>SHA-256</span>
           <input bind:this={checksumInput} bind:value={checksum} spellcheck="false" autocomplete="off"
             placeholder="64 hexadecimal characters" disabled={submitting} />
@@ -141,7 +185,7 @@
   </form>
 
   <div class="toolbar">
-    <nav aria-label="Filter downloads">
+    <nav aria-label="Filter downloads" style:--selected={filters.indexOf(filter)}>
       {#each filters as name}
         <button class={{ selected: filter === name }} aria-pressed={filter === name} onclick={() => filter = name}>
           {name}
@@ -174,7 +218,7 @@
           <h2>No matching files</h2>
           <button class="checksum" onclick={() => query = ''}>Clear search</button>
         {:else if filter === 'All'}
-          <img src="/inbox.webp" alt="" width="192" height="128" />
+          <img src="/inbox.webp" alt="" width="216" height="144" />
           <h2>No downloads yet</h2>
           <p>Paste a URL above to start your first download.</p>
         {:else}
@@ -187,6 +231,9 @@
 </main>
 
 <footer>
-  <span><FolderOpen size={16} /> Downloads / Downloader</span>
-  <span>{active.length} active {#if speed > 0}<span class="speed"><ArrowDownToLine size={15} /> {bytes(speed)}/s</span>{/if}</span>
+  <span><Files size={16} /> {visible.length} {visible.length === 1 ? 'file' : 'files'}</span>
+  <span>
+    <i class={{ busy: active.length > 0 }}></i>{active.length} active
+    {#if speed > 0}<span class="speed"><ArrowDownToLine size={15} /> {bytes(speed)}/s</span>{/if}
+  </span>
 </footer>

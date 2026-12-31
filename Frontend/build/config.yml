@@ -6,8 +6,8 @@ version: '3'
 # This information is used to generate the build assets.
 info:
   companyName: "Adnanoff029" # The name of the company
-  productName: "Downloader" # The name of the application
-  productIdentifier: "com.adnanoff029.downloader" # The unique product identifier
+  productName: "Fetchmark" # The name of the application
+  productIdentifier: "com.adnanoff029.fetchmark" # The unique product identifier
   description: "Download manager" # The application description
   copyright: "(c) 2026, Adnanoff029" # Copyright text
   comments: "Download manager" # Comments

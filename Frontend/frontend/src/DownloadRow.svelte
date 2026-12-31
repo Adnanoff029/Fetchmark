@@ -36,7 +36,7 @@
   </button>
 {/snippet}
 
-<article class={{ finished: !details }}>
+<article class={{ finished: !details, paused: status === 'paused' }}>
   <span class="file"><FileIcon size={23} strokeWidth={1.7} /></span>
   <div class="info">
     <div class="name" title={job.destination}>{job.destination}</div>
@@ -56,7 +56,11 @@
     </div>
     {#if details && status !== 'queued' && total !== 0}
       <div class="progress">
-        <progress aria-label={'Progress for ' + job.destination} max="100" value={percent ?? (status === 'downloading' && total === null ? undefined : 0)}></progress>
+        <div class="track" role="progressbar" aria-label={'Progress for ' + job.destination}
+          aria-valuenow={percent ?? undefined}>
+          <div class={['fill', { indeterminate: percent === null && status === 'downloading' }]}
+            style:transform={percent === null ? undefined : 'scaleX(' + percent / 100 + ')'}></div>
+        </div>
         {#if percent !== null}<span>{Math.floor(percent)}%</span>{/if}
       </div>
     {/if}
@@ -79,26 +83,49 @@
 </article>
 
 <style>
-  article { display: flex; align-items: center; gap: 16px; padding: 20px 4px; border-bottom: 1px solid var(--line); }
-  .file { display: grid; place-items: center; width: 42px; height: 46px; border-radius: 11px; color: var(--green); background: #e4f3ed; }
-  .finished .file { background: #eeefec; color: #65726c; }
+  article {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 19px 8px;
+    border-bottom: 1px solid var(--line);
+    animation: appear .28s var(--ease);
+    transition: border-color .24s;
+  }
+  .file {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 46px;
+    border-radius: 13px;
+    color: var(--accent);
+    background: var(--tint);
+    transition: color .24s, background-color .24s;
+  }
+  .finished .file, .paused .file { background: var(--soft); color: var(--muted); }
   .info { flex: 1; min-width: 0; }
   .name { font-size: 15px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
   .details, .progress, .actions, .status { display: flex; align-items: center; }
   .details, .progress { color: var(--muted); gap: 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
   .details { flex-wrap: wrap; margin-top: 5px; }
-  .details span + span::before { content: '·'; margin-right: 10px; color: #8f9994; }
-  .status { gap: 5px; font-weight: 550; }
-  .complete { color: var(--green); }
+  .details span + span::before { content: '·'; margin-right: 10px; color: var(--quiet); }
+  .status { gap: 5px; font-weight: 550; transition: color .24s; }
+  .complete { color: var(--accent); }
   .failed { color: var(--red); }
   .progress { margin-top: 9px; font-size: 12px; }
-  progress { appearance: none; height: 6px; flex: 1; border: 0; border-radius: 8px; background: #e3e8e4; overflow: hidden; }
-  progress::-webkit-progress-bar { background: #e3e8e4; }
-  progress::-webkit-progress-value { background: var(--green); border-radius: 8px; }
-  progress::-moz-progress-bar { background: var(--green); border-radius: 8px; }
-  progress:indeterminate { background: linear-gradient(90deg, #e3e8e4, var(--green), #e3e8e4) 0 / 40% 100% no-repeat #e3e8e4; animation: moving 1.4s ease-in-out infinite alternate; }
-  progress:indeterminate::-webkit-progress-bar { background: transparent; }
-  @keyframes moving { to { background-position: 100% 0; } }
+  .track { flex: 1; height: 6px; border-radius: 8px; background: var(--soft); overflow: hidden; }
+  .fill {
+    height: 100%;
+    transform-origin: left;
+    transform: scaleX(0);
+    background: var(--accent);
+    transition: transform .32s linear, background-color .24s;
+  }
+  .paused .fill { background: var(--quiet); }
+  .indeterminate { width: 32%; border-radius: 8px; transform: none; animation: moving 1.5s ease-in-out infinite alternate; }
+  @keyframes moving { to { transform: translateX(213%); } }
+  .progress span { min-width: 4ch; text-align: right; }
   .actions { gap: 4px; min-width: 76px; justify-content: end; }
   .remove { color: var(--muted); height: 36px; font-size: 13px; padding: 0 10px; }
+  .remove:enabled:hover { color: var(--red); }
 </style>

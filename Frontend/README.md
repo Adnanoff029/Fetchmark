@@ -1,8 +1,8 @@
-# Downloader desktop app
+# Fetchmark desktop app
 
 Build a fast, lightweight download manager for macOS, Windows, and Linux. The first working version should let someone paste a URL, choose a filename, watch progress, cancel a transfer, and download a file successfully.
 
-## Using Downloader
+## Using Fetchmark
 
 Paste an HTTP or HTTPS URL, and select **Download**. Leave **Save as** blank to use the server’s filename or a name based on the final URL and file type. Enter a filename to override the automatic choice. If a name is already in use, automatic naming adds a number before the extension. For a file with a published checksum, select **Add SHA-256** and enter the 64 hexadecimal characters. Use **Open folder** to see the downloaded files. **Remove from history** keeps the file on disk.
 
@@ -10,13 +10,13 @@ Use Command+L on macOS or Ctrl+L on Windows and Linux to focus the URL field. Co
 
 The desktop app runs the [Go backend](../Backend/README.md) in the same process. It uses the default limits of three active transfers, 100 queued jobs, and one stream per download. On shutdown the manager saves checkpoints for interrupted transfers. On startup it restores those jobs as paused and starts the saved queue.
 
-Downloads go to `Downloads/Downloader` in your home directory. You can enter a relative path to an existing subfolder. The manager stores its private `jobs.json` in the following directory.
+New installations save downloads in `Downloads/Fetchmark` in your home directory. You can enter a relative path to an existing subfolder. The manager stores its private `jobs.json` in the following directory. If you upgrade from Downloader, Fetchmark uses the existing `Downloader` folders for both files and history.
 
 | Platform | Application data |
 | --- | --- |
-| macOS | `~/Library/Application Support/Downloader` |
-| Windows | `%LOCALAPPDATA%\Downloader` or `%APPDATA%\Downloader` |
-| Linux | `$XDG_DATA_HOME/Downloader` or `~/.local/share/Downloader` |
+| macOS | `~/Library/Application Support/Fetchmark` |
+| Windows | `%LOCALAPPDATA%\Fetchmark` or `%APPDATA%\Fetchmark` |
+| Linux | `$XDG_DATA_HOME/Fetchmark` or `~/.local/share/Fetchmark` |
 
 ## Stack
 
@@ -72,9 +72,9 @@ The desktop module uses a local replacement for `../Backend`. The shared [engine
 
 ### Publish a GitHub release
 
-Push the project, including [the release workflow](../.github/workflows/release.yml), to the default branch of `Adnanoff029/Fetchmark`. On GitHub, open [Publish Downloader](https://github.com/Adnanoff029/Fetchmark/actions/workflows/release.yml), click **Run workflow**, select the default branch, and enter a new version such as `v0.1.0`. Click **Run workflow** to start the build and publish the release.
+Push the project, including [the release workflow](../.github/workflows/release.yml), to the default branch of `Adnanoff029/Fetchmark`. On GitHub, open [Publish Fetchmark](https://github.com/Adnanoff029/Fetchmark/actions/workflows/release.yml), click **Run workflow**, select `main`, and enter an unused version such as `v0.2.0`. Click **Run workflow** to start the build and publish the release.
 
-The workflow tests the app, builds the three downloads, and creates a GitHub release for the selected commit. Once the run finishes, check the latest entry on [Fetchmark releases](https://github.com/Adnanoff029/Fetchmark/releases) for `Downloader-macOS.zip`, `Downloader.exe`, and `Downloader-linux-amd64.deb`. The [installation guide](../README.md) lists these filenames. Use a new version for each release.
+The workflow uses the version you enter for the Git tag and all three packages. It tests the app and publishes the selected commit. Once the run finishes, check the latest entry on [Fetchmark releases](https://github.com/Adnanoff029/Fetchmark/releases) for `Fetchmark-macOS.zip`, `Fetchmark.exe`, and `Fetchmark-linux-amd64.deb`. The [installation guide](../README.md) lists these filenames.
 
 ## Backend integration
 

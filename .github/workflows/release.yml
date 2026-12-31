@@ -1,15 +1,20 @@
-name: Publish Downloader
+name: Publish Fetchmark
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'New version (for example v0.1.0)'
+        description: 'New release tag (vMAJOR.MINOR.PATCH)'
+        default: 'v0.2.0'
         required: true
         type: string
 
 permissions:
   contents: read
+
+concurrency:
+  group: publish-fetchmark-${{ inputs.version }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -20,15 +25,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-tags: true
           persist-credentials: false
-      - name: Check version
+      - name: Validate release tag and set package versions
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Use a version such as v0.1.0"
+          if [[ ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Use a version such as v0.2.0"
             exit 1
           fi
+          if git show-ref --verify --quiet "refs/tags/$VERSION"; then
+            echo "Tag $VERSION already exists. Choose a new version."
+            exit 1
+          fi
+          version="${VERSION#v}"
+          plutil -replace CFBundleVersion -string "$version" build/darwin/Info.plist
+          plutil -replace CFBundleShortVersionString -string "$version" build/darwin/Info.plist
+          python3 - "$version" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          version = sys.argv[1]
+          info = Path("build/windows/info.json")
+          metadata = json.loads(info.read_text())
+          metadata["fixed"].update(file_version=version, product_version=version)
+          metadata["info"]["0409"].update(FileVersion=version, ProductVersion=version)
+          info.write_text(json.dumps(metadata, indent=2) + "\n")
+          PY
+          sed -i '' "s/^version: .*/version: \"$version\"/" build/linux/nfpm/nfpm.yaml
       - uses: actions/setup-go@v7
         with:
           go-version-file: Frontend/go.mod
@@ -57,16 +83,21 @@ jobs:
           GIT_COMMITTER_EMAIL: ${{ github.repository_owner }}@users.noreply.github.com
         run: |
           mkdir -p release
-          ditto bin/macos/downloader.app "$RUNNER_TEMP/Downloader.app"
-          codesign --verify --deep --strict "$RUNNER_TEMP/Downloader.app"
-          ditto -c -k --keepParent "$RUNNER_TEMP/Downloader.app" release/Downloader-macOS.zip
+          architectures=$(lipo -archs bin/macos/fetchmark.app/Contents/MacOS/fetchmark)
+          if [[ "$architectures" != *arm64* || "$architectures" != *x86_64* ]]; then
+            echo "Expected a universal Mac app, found: $architectures"
+            exit 1
+          fi
+          ditto bin/macos/fetchmark.app "$RUNNER_TEMP/Fetchmark.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/Fetchmark.app"
+          ditto -c -k --keepParent "$RUNNER_TEMP/Fetchmark.app" release/Fetchmark-macOS.zip
           wails3 task windows:build ARCH=amd64
-          cp bin/downloader.exe release/Downloader.exe
+          cp bin/fetchmark.exe release/Fetchmark.exe
           GOARCH=amd64 wails3 task linux:create:deb ARCH=amd64 EXTRA_TAGS=purego
-          cp bin/downloader.deb release/Downloader-linux-amd64.deb
+          cp bin/fetchmark.deb release/Fetchmark-linux-amd64.deb
       - uses: actions/upload-artifact@v7
         with:
-          name: downloader-apps
+          name: fetchmark-apps
           path: Frontend/release/
           if-no-files-found: error
 
@@ -78,7 +109,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: downloader-apps
+          name: fetchmark-apps
           path: release
       - name: Publish the three downloads
         env:
@@ -87,8 +118,8 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           gh release create "$VERSION" \
-            --target "$GITHUB_SHA" --latest --title "Downloader $VERSION" \
+            --target "$GITHUB_SHA" --latest --title "Fetchmark $VERSION" \
             --notes "Download the file for your computer below. See the [installation guide](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md) for help." \
-            release/Downloader-macOS.zip \
-            release/Downloader.exe \
-            release/Downloader-linux-amd64.deb
+            release/Fetchmark-macOS.zip \
+            release/Fetchmark.exe \
+            release/Fetchmark-linux-amd64.deb
