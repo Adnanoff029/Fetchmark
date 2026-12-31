@@ -59,6 +59,7 @@ export class DownloadList {
     this.reads.clear()
     this.buffered = []
     try {
+      if (this.error) await Downloads.RetryStartup()
       const jobs = await Downloads.List()
       if (request !== this.snapshot) return
       this.rows = (jobs ?? []).map(job => new Row(job))
@@ -116,6 +117,10 @@ export class DownloadList {
   }
 
   async add(url: string, destination: string, digest: string | null) {
+    if (this.error) {
+      await this.load()
+      if (this.error) throw new Error(this.error)
+    }
     const job = await Downloads.Add(url, destination, digest)
     // The status event can arrive before the Add response.
     if (!this.rows.some(row => row.job.id === job.id)) await this.refresh(job.id)

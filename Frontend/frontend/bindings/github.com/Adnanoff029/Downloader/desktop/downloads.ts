@@ -44,3 +44,10 @@ export function Resume(id: string): $CancellablePromise<void> {
 export function Retry(id: string): $CancellablePromise<void> {
     return $Call.ByID(52388535, id);
 }
+
+/**
+ * RetryStartup lets the user recover after another instance releases the folders.
+ */
+export function RetryStartup(): $CancellablePromise<void> {
+    return $Call.ByID(1056326360);
+}

@@ -46,6 +46,7 @@ type Downloads struct {
 	mu         sync.RWMutex
 	jobs       *manager.Manager
 	client     *http.Client
+	ctx        context.Context
 	cancel     context.CancelFunc
 	done       chan struct{}
 	startupErr error
@@ -55,8 +56,22 @@ func (s *Downloads) ServiceStartup(ctx context.Context, _ application.ServiceOpt
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Keep the window available to display startup failures.
+	s.ctx = ctx
 	s.startupErr = s.start(ctx)
 	return nil
+}
+
+// RetryStartup lets the user recover after another instance releases the folders.
+func (s *Downloads) RetryStartup() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil || s.ctx.Err() != nil {
+		return errors.New("Fetchmark is closing.")
+	}
+	if s.startupErr != nil {
+		s.startupErr = s.start(s.ctx)
+	}
+	return s.ready()
 }
 
 func (s *Downloads) start(ctx context.Context) error {
@@ -68,7 +83,7 @@ func (s *Downloads) start(ctx context.Context) error {
 	if err != nil {
 		client.CloseIdleConnections()
 		if errors.Is(err, fsstate.ErrDirectoryInUse) {
-			return errors.New("Another process is using the download or data folder. Close it and reopen Fetchmark.")
+			return errors.New("Another app is using the download folders. Quit other copies of Downloader or Fetchmark and try again.")
 		}
 		return errors.New("Could not load download history. Check access to the application data folder.")
 	}
@@ -87,6 +102,7 @@ func (s *Downloads) start(ctx context.Context) error {
 func (s *Downloads) ServiceShutdown() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ctx = nil
 	s.stop()
 	return nil
 }

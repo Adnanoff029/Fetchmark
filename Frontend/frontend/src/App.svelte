@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
+  import { Clipboard } from '@wailsio/runtime'
   import { ArrowDownToLine, Check, Files, FolderOpen, Hash, Link2, LoaderCircle, Moon, Search, Sun, X } from '@lucide/svelte'
   import { cubicOut } from 'svelte/easing'
   import { prefersReducedMotion } from 'svelte/motion'
@@ -26,8 +27,10 @@
   let checksum = $state('')
   let showChecksum = $state(false)
   let submitting = $state(false)
+  let pasting = $state(false)
   let formError = $state('')
   let folderError = $state('')
+  let alert = $derived(formError && formError !== list.error ? formError : folderError)
   let urlInput: HTMLInputElement
   let checksumInput = $state<HTMLInputElement>()
   let searchInput: HTMLInputElement
@@ -40,6 +43,7 @@
   let speed = $derived(active.reduce((sum, row) => sum + Math.max(0, row.progress?.bytesPerSecond ?? 0), 0))
 
   onMount(() => {
+    urlInput.focus()
     try {
       const saved = localStorage.getItem('fetchmark.theme')
       if (saved === 'light' || saved === 'dark') theme = saved
@@ -72,6 +76,33 @@
     url = value
     formError = ''
     filename = ''
+  }
+
+  function pasteURL(text: string) {
+    urlInput.focus()
+    const value = text.trim()
+    if (value) changeURL(value)
+    else formError = 'Copy a download URL first.'
+  }
+
+  async function pasteFromClipboard() {
+    pasting = true
+    try {
+      const text = await Clipboard.Text()
+      if (!url && !submitting) pasteURL(text)
+    } catch {
+      formError = 'Couldn’t read the clipboard. Paste directly into the URL field.'
+      urlInput.focus()
+    } finally {
+      pasting = false
+    }
+  }
+
+  function handlePaste(event: ClipboardEvent) {
+    // Let editable fields handle their own selection and insertion.
+    if (event.target instanceof HTMLInputElement || submitting || url || !event.clipboardData) return
+    event.preventDefault()
+    pasteURL(event.clipboardData.getData('text/plain'))
   }
 
   function reset() {
@@ -118,7 +149,7 @@
   }
 </script>
 
-<svelte:window onkeydown={shortcut} />
+<svelte:window onkeydown={shortcut} onpaste={handlePaste} />
 
 <header>
   <h1><img src={logo} alt="" width="40" height="40" />Fetchmark</h1>
@@ -135,12 +166,12 @@
 </header>
 
 <main>
-  <form onsubmit={submit}>
+  <form onsubmit={submit} novalidate>
     <div class={['entry', { filled: url.trim() }]}>
       <label class="field">
         <Link2 size={20} />
         <input bind:this={urlInput} type="url" placeholder="Paste a download URL" aria-label="Download URL"
-          spellcheck="false" autocomplete="off" required disabled={submitting || !!list.error}
+          spellcheck="false" autocomplete="off" required disabled={submitting}
           value={url} oninput={event => changeURL(event.currentTarget.value)} />
         {#if url}
           <button type="button" class="icon-button" aria-label="Clear URL" disabled={submitting} onclick={reset}>
@@ -148,7 +179,12 @@
           </button>
         {/if}
       </label>
-      <button class="primary" type="submit" disabled={submitting || list.loading || !!list.error || !url.trim()}>
+      {#if !url}
+        <button type="button" class="paste" disabled={pasting || submitting} onclick={pasteFromClipboard}>
+          Paste
+        </button>
+      {/if}
+      <button class="primary" type="submit" disabled={submitting || !url.trim()}>
         {#if submitting}<LoaderCircle class="spin" size={18} />{:else}<ArrowDownToLine size={18} />{/if}
         Download
       </button>
@@ -179,8 +215,8 @@
         </label>
       {/if}
     {/if}
-    {#if formError || folderError}
-      <div class="error" role="alert">{formError || folderError}</div>
+    {#if alert}
+      <div class="error" role="alert">{alert}</div>
     {/if}
   </form>
 
@@ -200,13 +236,17 @@
   </div>
 
   <section aria-label="Downloads" class="list">
-    {#if list.error}
+    {#if list.loading}
+      <div class="empty" role="status"><LoaderCircle class="spin" size={24} /></div>
+    {:else if list.error}
       <div class="empty" role="alert">
         <h2>Couldn’t open downloads</h2>
         <p>{list.error}</p>
+        <button class="checksum" disabled={submitting} onclick={() => {
+          formError = ''
+          void list.load()
+        }}>Try again</button>
       </div>
-    {:else if list.loading}
-      <div class="empty" role="status"><LoaderCircle class="spin" size={24} /></div>
     {:else if visible.length}
       {#each visible as row (row.job.id)}
         <DownloadRow {row} act={action => list.act(row, action)} />
