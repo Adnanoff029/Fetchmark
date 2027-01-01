@@ -198,21 +198,30 @@ func (s *Downloads) get(id string) (Job, error) {
 }
 
 func (s *Downloads) Add(sourceURL, destination string, expectedSHA256 *string) (Job, error) {
+	return s.add(engine.Submission{SourceURL: sourceURL, Destination: destination, ExpectedSHA256: expectedSHA256})
+}
+
+func (s *Downloads) add(submission engine.Submission) (Job, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if err := s.ready(); err != nil {
 		return Job{}, err
 	}
-	automatic := destination == ""
-	if automatic {
-		destination = "Download"
-	} else if err := checkDestination(s.cfg.DownloadDir, destination); err != nil {
+	if submission.Destination == "" {
+		submission.AutoName = true
+		submission.Destination = "Download"
+	} else if err := checkDestination(s.cfg.DownloadDir, submission.Destination); err != nil {
 		return Job{}, err
 	}
-	id, err := engine.Submit(s.jobs, engine.Submission{
-		SourceURL: sourceURL, Destination: destination, ExpectedSHA256: expectedSHA256, AutoName: automatic,
-	})
+	id, err := engine.Submit(s.jobs, submission)
 	if err != nil {
+		if submission.ID != "" {
+			// The queue persists the ID before starting the transfer. A retry
+			// after a lost reply or restart can recover the original job.
+			if existing, ok := s.jobs.Get(submission.ID); ok && existing.SourceURL == submission.SourceURL {
+				return summary(existing), nil
+			}
+		}
 		var invalid *engine.ValidationError
 		if errors.As(err, &invalid) {
 			if invalid.Code == "invalid_sha256" {

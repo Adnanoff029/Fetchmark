@@ -8,6 +8,8 @@ import (
 )
 
 type Submission struct {
+	// ID is optional. A caller retrying a submission can reuse a stable ID.
+	ID             string
 	SourceURL      string
 	Destination    string
 	AutoName       bool
@@ -40,7 +42,10 @@ func Submit(jobs Enqueuer, req Submission) (string, error) {
 			return "", &ValidationError{"invalid_sha256", err}
 		}
 	}
-	id := rand.Text()
+	id := req.ID
+	if id == "" {
+		id = rand.Text()
+	}
 	return id, jobs.EnqueueDownload(model.Download{
 		ID: id, SourceURL: req.SourceURL, Destination: req.Destination,
 		ExpectedSHA256: digest, AutoName: req.AutoName,

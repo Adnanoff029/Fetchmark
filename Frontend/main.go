@@ -74,6 +74,7 @@ func main() {
 		Mac:         application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
 	})
 	service.app = app
+	registerSafari(app, service)
 	app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title: "Fetchmark",
 		Width: 1024, Height: 690,

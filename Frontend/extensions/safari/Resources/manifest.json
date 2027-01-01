@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Fetchmark",
+  "description": "Send a link to Fetchmark from Safari’s right-click menu.",
+  "version": "0.1.0",
+  "permissions": ["activeTab", "contextMenus", "nativeMessaging"],
+  "background": {
+    "scripts": ["background.js"]
+  }
+}
